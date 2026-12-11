@@ -6,7 +6,7 @@ Ibis is a Windows PowerShell DFIR orchestration tool. It prepares common forensi
 
 The project is a fresh build from scratch. It utilises proven analyst workflow knowledge, command lines, and edge cases while keeping the implementation maintainable, testable, and extendable.
 
-Current version: `v0.7.8`.
+Current version: `v0.7.9`.
 
 ## Build From Scratch Shape
 
@@ -141,7 +141,7 @@ Current tool set includes:
 
 Use staged installs. Do not extract directly over an existing install.
 
-For shared install directories such as `EZTools\net10`, back up only conflicting staged items, not the whole shared folder. Match the folder as `EZTools\net*` so the next framework move needs no code change.
+For shared install directories such as `EZTools\net`, back up only conflicting staged items, not the whole shared folder. Match the folder as `EZTools\net*` so the next framework move needs no code change.
 
 Prefer staging under the final install directory for Defender-sensitive tools. Chainsaw, Hayabusa, Takajo, and rule-heavy archives can trigger Defender if extracted under `%TEMP%`. Use short staging paths such as `_s\<id>\d` and `_s\<id>\x` to reduce long-path extraction failures.
 
@@ -155,9 +155,9 @@ Check for partial installs. If files exist but the expected executable is missin
 
 Known layout quirks:
 
-- EvtxECmd has its own `EZTools\net10\EvtxECmd` subfolder.
-- Most other current EZTools sit directly under `EZTools\net10`.
-- EZTools are framework-dependent .NET 10 builds downloaded from `https://download.ericzimmermanstools.com/net/<Tool>.zip`. The download path carries no framework version, so a future move changes the install folder only.
+- EvtxECmd has its own `EZTools\net\EvtxECmd` subfolder.
+- Most other current EZTools sit directly under `EZTools\net`.
+- EZTools are framework-dependent .NET 10 builds downloaded from `https://download.ericzimmermanstools.com/net/<Tool>.zip`. Install them under `EZTools\net`, the same folder Eric Zimmerman's own `Get-ZimmermanTools.ps1` uses. Neither the download path nor the folder carries a framework version, so do not add one.
 - Chainsaw may require renaming a platform-specific executable to the configured expected executable.
 - Takajo will not write to an existing output folder, so back up the folder first.
 

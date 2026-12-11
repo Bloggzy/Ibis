@@ -1,8 +1,8 @@
 {
   "id": "zimmerman-pecmd",
   "name": "Eric Zimmerman's PECmd",
-  "executablePath": "EZTools\\net10\\PECmd.exe",
-  "installDirectory": "EZTools\\net10",
+  "executablePath": "EZTools\\net\\PECmd.exe",
+  "installDirectory": "EZTools\\net",
   "packageType": "zip",
   "downloadUrl": "https://download.ericzimmermanstools.com/net/PECmd.zip",
   "manualUrl": "https://ericzimmerman.github.io/#!index.md",

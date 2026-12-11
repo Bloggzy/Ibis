@@ -1,8 +1,8 @@
 {
   "id": "zimmerman-srumecmd",
   "name": "Eric Zimmerman's SrumECmd",
-  "executablePath": "EZTools\\net10\\SrumECmd.exe",
-  "installDirectory": "EZTools\\net10",
+  "executablePath": "EZTools\\net\\SrumECmd.exe",
+  "installDirectory": "EZTools\\net",
   "packageType": "zip",
   "downloadUrl": "https://download.ericzimmermanstools.com/net/SrumECmd.zip",
   "manualUrl": "https://ericzimmerman.github.io/#!index.md",

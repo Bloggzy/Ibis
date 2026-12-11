@@ -1,8 +1,8 @@
 {
   "id": "zimmerman-mftecmd",
   "name": "Eric Zimmerman's MFTECmd",
-  "executablePath": "EZTools\\net10\\MFTECmd.exe",
-  "installDirectory": "EZTools\\net10",
+  "executablePath": "EZTools\\net\\MFTECmd.exe",
+  "installDirectory": "EZTools\\net",
   "packageType": "zip",
   "downloadUrl": "https://download.ericzimmermanstools.com/net/MFTECmd.zip",
   "manualUrl": "https://github.com/EricZimmerman/MFTECmd",

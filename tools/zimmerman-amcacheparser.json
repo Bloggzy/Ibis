@@ -1,8 +1,8 @@
 {
   "id": "zimmerman-amcacheparser",
   "name": "Eric Zimmerman's AmcacheParser",
-  "executablePath": "EZTools\\net10\\AmcacheParser.exe",
-  "installDirectory": "EZTools\\net10",
+  "executablePath": "EZTools\\net\\AmcacheParser.exe",
+  "installDirectory": "EZTools\\net",
   "packageType": "zip",
   "downloadUrl": "https://download.ericzimmermanstools.com/net/AmcacheParser.zip",
   "manualUrl": "https://ericzimmerman.github.io/#!index.md",

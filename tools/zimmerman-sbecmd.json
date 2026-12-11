@@ -1,8 +1,8 @@
 {
   "id": "zimmerman-sbecmd",
   "name": "Eric Zimmerman's SBECmd",
-  "executablePath": "EZTools\\net10\\SBECmd.exe",
-  "installDirectory": "EZTools\\net10",
+  "executablePath": "EZTools\\net\\SBECmd.exe",
+  "installDirectory": "EZTools\\net",
   "packageType": "zip",
   "downloadUrl": "https://download.ericzimmermanstools.com/net/SBECmd.zip",
   "manualUrl": "https://ericzimmerman.github.io/#!index.md",

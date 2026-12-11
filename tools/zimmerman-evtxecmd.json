@@ -1,8 +1,8 @@
 {
   "id": "zimmerman-evtxecmd",
   "name": "Eric Zimmerman's EvtxECmd",
-  "executablePath": "EZTools\\net10\\EvtxECmd\\EvtxECmd.exe",
-  "installDirectory": "EZTools\\net10\\EvtxECmd",
+  "executablePath": "EZTools\\net\\EvtxECmd\\EvtxECmd.exe",
+  "installDirectory": "EZTools\\net\\EvtxECmd",
   "packageType": "zip",
   "downloadUrl": "https://download.ericzimmermanstools.com/net/EvtxECmd.zip",
   "manualUrl": "https://ericzimmerman.github.io/#!index.md",

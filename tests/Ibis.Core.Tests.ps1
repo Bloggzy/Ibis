@@ -6,7 +6,7 @@ Describe 'Ibis core configuration' {
     It 'loads the main configuration' {
         $config = Get-IbisConfig -ProjectRoot $projectRoot
         $config.name | Should Be 'Ibis'
-        $config.version | Should Be '0.7.8'
+        $config.version | Should Be '0.7.9'
     }
 
     It 'records release history in the changelog' {
@@ -479,9 +479,9 @@ Describe 'Ibis tool download metadata' {
         $tools = @(Get-IbisToolDefinition -ProjectRoot $projectRoot -Config $config)
         $evtx = Get-IbisToolDefinitionById -ToolDefinitions $tools -Id 'zimmerman-evtxecmd'
 
-        $evtx.executablePath | Should Be 'EZTools\net10\EvtxECmd\EvtxECmd.exe'
-        $evtx.installDirectory | Should Be 'EZTools\net10\EvtxECmd'
-        Get-IbisToolInstallDirectory -ToolsRoot 'C:\DFIR\Tools' -ToolDefinition $evtx | Should Be 'C:\DFIR\Tools\EZTools\net10\EvtxECmd'
+        $evtx.executablePath | Should Be 'EZTools\net\EvtxECmd\EvtxECmd.exe'
+        $evtx.installDirectory | Should Be 'EZTools\net\EvtxECmd'
+        Get-IbisToolInstallDirectory -ToolsRoot 'C:\DFIR\Tools' -ToolDefinition $evtx | Should Be 'C:\DFIR\Tools\EZTools\net\EvtxECmd'
     }
 }
 
@@ -674,7 +674,7 @@ Describe 'Ibis staged tool installs' {
 
     It 'publishes staged files into a shared install directory without backing up unrelated tools' {
         $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
-        $installRoot = Join-Path $tempRoot 'EZTools\net10'
+        $installRoot = Join-Path $tempRoot 'EZTools\net'
         $stageRoot = Join-Path $tempRoot 'stage'
         New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
         New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
@@ -694,7 +694,7 @@ Describe 'Ibis staged tool installs' {
 
     It 'backs up only conflicting staged items when publishing' {
         $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
-        $installRoot = Join-Path $tempRoot 'EZTools\net10'
+        $installRoot = Join-Path $tempRoot 'EZTools\net'
         $stageRoot = Join-Path $tempRoot 'stage'
         New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
         New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
@@ -3851,10 +3851,12 @@ Describe 'Ibis Eric Zimmerman .NET 10 tool metadata' {
         }
     }
 
-    It 'installs every Eric Zimmerman tool under the .NET 10 folder' {
+    It 'installs every Eric Zimmerman tool under the same net folder as Get-ZimmermanTools' {
+        # Get-ZimmermanTools saves .NET 10 builds to <Dest>\net, with no version
+        # in the folder name. Matching it lets both installers share one folder.
         foreach ($tool in $zimmermanTools) {
-            $tool.installDirectory | Should Match '^EZTools\\net10'
-            $tool.executablePath | Should Match '^EZTools\\net10\\'
+            $tool.installDirectory | Should Match '^EZTools\\net(\\|$)'
+            $tool.executablePath | Should Match '^EZTools\\net\\'
         }
     }
 

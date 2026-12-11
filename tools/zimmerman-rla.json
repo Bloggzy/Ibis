@@ -1,8 +1,8 @@
 {
   "id": "zimmerman-rla",
   "name": "Eric Zimmerman's rla",
-  "executablePath": "EZTools\\net10\\rla.exe",
-  "installDirectory": "EZTools\\net10",
+  "executablePath": "EZTools\\net\\rla.exe",
+  "installDirectory": "EZTools\\net",
   "packageType": "zip",
   "downloadUrl": "https://download.ericzimmermanstools.com/net/rla.zip",
   "manualUrl": "https://ericzimmerman.github.io/#!index.md",

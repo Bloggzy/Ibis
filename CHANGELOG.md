@@ -4,6 +4,10 @@ All notable Ibis changes are recorded here.
 
 Ibis uses pre-1.0 semantic-style versioning while it is still in beta. Patch releases such as `v0.5.1` are intended for incremental project changes and small feature additions.
 
+## v0.7.9 - 2026-12-12
+
+- Eric Zimmerman tools now install under `EZTools\net`, not `EZTools\net10`. Eric Zimmerman's own installer, `Get-ZimmermanTools.ps1`, has saved .NET 10 builds to a folder named `net` since 17 October 2026, with no version in the name. Ibis picked `net10` itself in v0.7.6. Now Ibis and `Get-ZimmermanTools.ps1` can share one folder, and the next .NET move needs no rename. Tools already installed under `EZTools\net10` are reported as missing; download them again and delete the old folder when you are satisfied with the new one.
+
 ## v0.7.8 - 2026-11-24
 
 - NTFS Metadata now parses `$MFT` once instead of twice. Ibis ran MFTECmd against `$MFT`, then again against `$J` with `-m $MFT` to fill in parent paths. MFTECmd 2026.10 also writes the full `$MFT` CSV during that `-m` pass, byte for byte the same as the first pass, under its own timestamped name. So every run parsed `$MFT` twice and left a duplicate `<timestamp>_MFTECmd_$MFT_Output.csv` beside `HOSTNAME-MFTECmd-MFT-Output.csv`. On a 1.2 GB `$MFT` that duplicate is about 650 MB. Ibis now runs the `$J` pass first and renames its `$MFT` CSV. The `$J` output is unchanged.

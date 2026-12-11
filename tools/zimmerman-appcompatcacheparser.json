@@ -1,8 +1,8 @@
 {
   "id": "zimmerman-appcompatcacheparser",
   "name": "Eric Zimmerman's AppCompatCacheParser",
-  "executablePath": "EZTools\\net10\\AppCompatCacheParser.exe",
-  "installDirectory": "EZTools\\net10",
+  "executablePath": "EZTools\\net\\AppCompatCacheParser.exe",
+  "installDirectory": "EZTools\\net",
   "packageType": "zip",
   "downloadUrl": "https://download.ericzimmermanstools.com/net/AppCompatCacheParser.zip",
   "manualUrl": "https://ericzimmerman.github.io/#!index.md",
