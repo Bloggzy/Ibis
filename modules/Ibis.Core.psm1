@@ -9545,9 +9545,25 @@ function New-IbisIisLogParserServicePlan {
         $expectedRows = 0
         foreach ($member in $members) { $expectedRows += $member.RowCountFor($signature) }
 
+        # Where this #Fields set first appears, so the parts note can say
+        # where the logging change happened. Files are in name order, which
+        # for u_exYYMMDD names is date order.
+        $firstSeenPath = $null
+        $firstSeenLine = $null
+        foreach ($member in $members) {
+            $firstSegment = @($member.Segments | Where-Object { $_.Signature -eq $signature -and $_.RowCount -gt 0 }) | Select-Object -First 1
+            if ($firstSegment) {
+                $firstSeenPath = $member.Path
+                $firstSeenLine = $firstSegment.FieldsLine
+                break
+            }
+        }
+
         $parts += [pscustomobject]@{
             Part = $partNumber
             Fields = $signature
+            FirstSeenPath = $firstSeenPath
+            FirstSeenLine = $firstSeenLine
             OutputPath = $outputPath
             SourceFiles = @($members | ForEach-Object { $_.Path })
             InputPaths = @($inputs)
@@ -9572,6 +9588,112 @@ function New-IbisIisLogParserServicePlan {
         Utf8Input = [bool]$utf8Input
         Parts = @($parts)
     }
+}
+
+function Write-IbisIisLogParserPartsNote {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$Plan,
+
+        [AllowEmptyCollection()]
+        [object[]]$PartResults = @(),
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputDirectory,
+
+        [AllowEmptyString()]
+        [string]$Hostname = ''
+    )
+
+    # A -part2 CSV beside the main one is easy to miss or to mistake for a
+    # duplicate. This note sits beside them and says what they are.
+    $parts = @($Plan.Parts)
+    if ($parts.Count -lt 2) {
+        return $null
+    }
+
+    $title = $Plan.Service
+    if (-not [string]::IsNullOrWhiteSpace([string]$Plan.SiteName)) {
+        $title = '{0} ({1})' -f $Plan.Service, $Plan.SiteName
+    }
+    $notePath = Join-Path $OutputDirectory (New-IbisHostPrefixedFileName -Hostname $Hostname -Suffix ('IIS-{0}-Parts-Explained.txt' -f $Plan.OutputName))
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $heading = "IIS log columns changed: $title"
+    $lines.Add($heading)
+    $lines.Add(('=' * $heading.Length))
+    $lines.Add('')
+    $lines.Add("Ibis wrote $($parts.Count) CSV files for this service, not one, because the")
+    $lines.Add('columns in its IIS logs changed. A CSV can have only one set of column')
+    $lines.Add('names, so each set of columns has its own CSV. No rows are duplicated:')
+    $lines.Add('each row is in exactly one of the CSV files.')
+    $lines.Add('')
+    $lines.Add('Why the columns change')
+    $lines.Add('- Each IIS log has a "#Fields" line. It names the columns of the rows after it.')
+    $lines.Add('- When someone changes which fields IIS logs (in IIS Manager: Logging >')
+    $lines.Add('  Select Fields, or in applicationHost.config), IIS writes a new #Fields line,')
+    $lines.Add('  and the rows after it have different columns.')
+    $lines.Add('- IIS also repeats the #Fields line after a restart. That does not make a new')
+    $lines.Add('  part unless the columns are different.')
+    $lines.Add('')
+    $lines.Add('Why this can matter')
+    $lines.Add('- A change of logged fields means the IIS logging settings were changed.')
+    $lines.Add('  Check when it happened (see "First seen" below) and who could have done it.')
+    $lines.Add('  A field that stops being logged can hide activity.')
+    $lines.Add('')
+    $lines.Add('Why Ibis does not put everything in one CSV')
+    $lines.Add('- Log Parser 2.2 keeps the first set of columns for the whole run. It pushes')
+    $lines.Add('  the extra values of later rows into the last column, with no error, so')
+    $lines.Add('  those rows would have wrong values.')
+    $lines.Add('')
+    $lines.Add('The CSV files')
+
+    $firstFields = @(([string]$parts[0].Fields) -split ' ' | Where-Object { $_ })
+    foreach ($part in $parts) {
+        $result = @($PartResults | Where-Object { $_.Part -eq $part.Part }) | Select-Object -First 1
+        $fields = @(([string]$part.Fields) -split ' ' | Where-Object { $_ })
+        $lines.Add('')
+        $lines.Add(('Part {0}: {1}' -f $part.Part, (Split-Path -Path $part.OutputPath -Leaf)))
+        $rowsText = '  Rows: {0} good row(s) in the logs' -f $part.ExpectedRows
+        if ($result -and $null -ne $result.RowsOutput) {
+            $rowsText = '{0}; Log Parser wrote {1}' -f $rowsText, $result.RowsOutput
+        }
+        if ($result -and $result.Status -and $result.Status -ne 'Completed') {
+            $rowsText = '{0}; status {1}: {2}' -f $rowsText, $result.Status, $result.Message
+        }
+        $lines.Add($rowsText)
+        if ($part.FirstSeenPath) {
+            $lines.Add(('  First seen: {0}, line {1}' -f $part.FirstSeenPath, $part.FirstSeenLine))
+        }
+        $lines.Add(('  Log files: {0}' -f @($part.SourceFiles).Count))
+        $lines.Add(('  Columns ({0}): {1}' -f $fields.Count, ($fields -join ' ')))
+        if ($part.Part -gt 1) {
+            $added = @($fields | Where-Object { $firstFields -notcontains $_ })
+            $removed = @($firstFields | Where-Object { $fields -notcontains $_ })
+            $addedText = if ($added.Count -gt 0) { $added -join ' ' } else { 'none' }
+            $removedText = if ($removed.Count -gt 0) { $removed -join ' ' } else { 'none' }
+            $lines.Add(('  Compared with part 1: added {0}; removed {1}' -f $addedText, $removedText))
+            if ($added.Count -eq 0 -and $removed.Count -eq 0) {
+                $lines.Add('  (Same columns in a different order.)')
+            }
+        }
+    }
+
+    $lines.Add('')
+    $lines.Add('How to read them')
+    $lines.Add('- To see all activity for this service, read every part. One log file can')
+    $lines.Add('  hold rows of more than one part, if the change happened during that day.')
+    $lines.Add('- RowNumber is the line number in the original log file, also for rows that')
+    $lines.Add('  Ibis read from a fixed copy under _Working.')
+    $lines.Add('- IIS log date and time are UTC unless the site uses local time rollover.')
+    $lines.Add('- Details for each part are in _Working\' + (New-IbisHostPrefixedFileName -Hostname $Hostname -Suffix 'IIS-LogParser.json') + '.')
+
+    if (-not (Test-Path -LiteralPath $OutputDirectory)) {
+        New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    }
+    [System.IO.File]::WriteAllText($notePath, (($lines.ToArray() -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $notePath
 }
 
 function Invoke-IbisIisLogParser {
@@ -9773,10 +9895,24 @@ function Invoke-IbisIisLogParser {
                 $serviceStatus = 'Completed With Warnings'
             }
 
+            $partsNotePath = $null
+            if ($plan.Parts.Count -gt 1) {
+                try {
+                    $partsNotePath = Write-IbisIisLogParserPartsNote -Plan $plan -PartResults $partResults -OutputDirectory $outputDirectory -Hostname $safeHost
+                }
+                catch {
+                    $warnings += "$($plan.Service): the note that explains the -part CSVs could not be written: $($_.Exception.Message)"
+                }
+            }
+
             $rowsWritten = 0
             foreach ($partResult in $partResults) { if ($partResult.RowsOutput) { $rowsWritten += $partResult.RowsOutput } }
             $notes = @('{0} of {1} log file(s) parsed, {2} row(s) written to {3} CSV(s)' -f $plan.UsableFileCount, $plan.LogFileCount, $rowsWritten, @($partResults | Where-Object { $_.OutputPath }).Count)
-            if ($plan.Parts.Count -gt 1) { $notes += "the #Fields set changed, so there is one CSV per set ($($plan.Parts.Count))" }
+            if ($plan.Parts.Count -gt 1) {
+                $partsText = "the logged columns changed, so there is one CSV per set of columns ($($plan.Parts.Count))"
+                if ($partsNotePath) { $partsText = "$partsText; see $partsNotePath" }
+                $notes += $partsText
+            }
             if ($plan.BadRowCount -gt 0) { $notes += "$($plan.BadRowCount) bad row(s) left out and listed in $rejectedRowsPath" }
             if ($plan.BadRowsNotListed -gt 0) { $notes += "$($plan.BadRowsNotListed) of them not listed (limit 1000 per file)" }
             if ($plan.ExcludedFiles.Count -gt 0) { $notes += "$($plan.ExcludedFiles.Count) file(s) skipped (see ExcludedFiles in the summary JSON)" }
@@ -9795,6 +9931,7 @@ function Invoke-IbisIisLogParser {
                 ExcludedFiles = $plan.ExcludedFiles
                 BadRowCount = $plan.BadRowCount
                 RejectedRowsPath = $rejectedRowsPath
+                PartsNotePath = $partsNotePath
                 Parts = @($partResults)
                 Status = $serviceStatus
                 Message = $serviceMessage
@@ -10444,6 +10581,7 @@ Export-ModuleMember -Function Get-IbisLogParserArgumentList
 Export-ModuleMember -Function Get-IbisLogParserExitCodeMessage
 Export-ModuleMember -Function ConvertFrom-IbisLogParserOutput
 Export-ModuleMember -Function New-IbisIisLogParserServicePlan
+Export-ModuleMember -Function Write-IbisIisLogParserPartsNote
 Export-ModuleMember -Function Invoke-IbisIisLogParser
 Export-ModuleMember -Function Get-IbisRegexValue
 Export-ModuleMember -Function ConvertFrom-IbisSystemSummaryRegRipperOutput

@@ -1,6 +1,6 @@
 ﻿{
   "name": "Ibis",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "defaultToolsRoot": "C:\\DFIR\\Tools",
   "defaultSourceRoot": "C:\\Source\\Evidence",
   "defaultOutputRoot": "C:\\Export\\Output",

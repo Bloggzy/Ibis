@@ -8,7 +8,7 @@ Licensed under the Apache License, Version 2.0. Provided AS IS, without warranti
 
 ## Status
 
-Current version: `v0.8.0`
+Current version: `v0.8.1`
 
 Ibis is pre-1.0 beta software. The current version and default settings are stored in `config.json`, and notable changes are recorded in `CHANGELOG.md`.
 
@@ -200,6 +200,7 @@ Examples:
 - `IIS\Config\HOSTNAME-IIS-Sites.csv`
 - `IIS\LogParser\HOSTNAME-IIS-W3SVC1.csv`
 - `IIS\LogParser\HOSTNAME-IIS-W3SVC1-RejectedRows.csv`
+- `IIS\LogParser\HOSTNAME-IIS-W3SVC1-Parts-Explained.txt`
 
 Intermediate files, rendered SQL, stderr captures, copied hives, and helper outputs are stored under `_Working` folders where practical. Empty Takajo workspaces are removed after processing.
 
@@ -305,7 +306,7 @@ Log Parser's `-i:W3C` input loses data on damaged logs without an error. It join
 
 - Clean logs are read where they are.
 - A log with bad rows, more than one `#Fields` set, a path over 240 characters, or a `'` in its path gets a fixed copy under `IIS\LogParser\_Working\stage`. Each removed line becomes a `#Remark` line, so the `RowNumber` column still matches the line in the original file. For these rows `LogFilename` points at the fixed copy; the summary JSON maps each copy back to its source.
-- When the `#Fields` set changes, each set gets its own CSV: `HOSTNAME-IIS-W3SVC1.csv`, then `HOSTNAME-IIS-W3SVC1-part2.csv`.
+- When the `#Fields` set changes, each set gets its own CSV: `HOSTNAME-IIS-W3SVC1.csv`, then `HOSTNAME-IIS-W3SVC1-part2.csv`. A note beside them, `HOSTNAME-IIS-W3SVC1-Parts-Explained.txt`, says why there is more than one CSV, and for each part gives the columns, the row count, and the file and line where that set of columns first appears. A change of logged fields means the IIS logging settings were changed, which can be worth following up.
 - Every removed row is listed in `HOSTNAME-IIS-<Service>-RejectedRows.csv` with its file, line number, reason, and text. Broken rows can be worth reading: they are sometimes attack traffic.
 - Zero-byte logs and logs that are not W3C text (IIS native, NCSA, binary) are skipped and listed in the summary JSON.
 - Ibis compares Log Parser's row count with its own count of good rows and warns when they differ.
@@ -436,7 +437,7 @@ Windows PowerShell 5.1:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-Location 'C:\Tools\Ibis'; Import-Module .\modules\Ibis.Core.psm1 -Force; Import-Module .\modules\Ibis.Gui.psm1 -Force; Invoke-Pester -Path .\tests -PassThru | Select-Object TotalCount, PassedCount, FailedCount"
 ```
 
-As of `v0.8.0`, both test runs pass with `340` tests.
+As of `v0.8.1`, both test runs pass with `344` tests.
 
 `tests\manual` holds slower whole-module checks that are run by hand rather than as part of the Pester suite. `Verify-ParseUsbContainment.ps1` proves the ParseUSBs module cannot alter source evidence: it builds a synthetic read-only evidence tree, substitutes a stand-in parser that records its command line, runs the module, and compares a SHA-256 and last-write snapshot of the source tree taken before and after. It needs Windows PowerShell 5.1 and no real tools, evidence, or network access.
 

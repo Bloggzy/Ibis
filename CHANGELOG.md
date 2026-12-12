@@ -4,6 +4,10 @@ All notable Ibis changes are recorded here.
 
 Ibis uses pre-1.0 semantic-style versioning while it is still in beta. Patch releases such as `v0.5.1` are intended for incremental project changes and small feature additions.
 
+## v0.8.1 - 2026-12-12
+
+- When the IIS log columns change and Log Parser writes a `-part2` CSV, Ibis now also writes `HOSTNAME-IIS-<Service>-Parts-Explained.txt` beside the CSVs. It says why there is more than one CSV and that no row is in two of them. For each part it gives the CSV name, the row count from the logs and from Log Parser, the log file and line where that set of columns first appears, and the columns, with what was added or removed compared with part 1. It also says why the change can matter: the IIS logging settings were changed. Before, the only explanation was in the run log and the summary JSON. The service message in the run log names the note.
+
 ## v0.8.0 - 2026-12-12
 
 - Added Microsoft Log Parser 2.2 (2.2.10) to the tool set. Ibis downloads `LogParser.msi` from Microsoft and unpacks it with `msiexec /a` (an administrative install) into `LogParser` under the tools folder. Nothing is registered, nothing goes to Program Files, and no administrator rights are needed. `LogParser.exe` runs on its own; `LogParser.dll` is not registered because Ibis does not use it.

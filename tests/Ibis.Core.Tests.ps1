@@ -6,7 +6,7 @@ Describe 'Ibis core configuration' {
     It 'loads the main configuration' {
         $config = Get-IbisConfig -ProjectRoot $projectRoot
         $config.name | Should Be 'Ibis'
-        $config.version | Should Be '0.8.0'
+        $config.version | Should Be '0.8.1'
     }
 
     It 'records release history in the changelog' {
@@ -5210,5 +5210,98 @@ Describe 'Ibis IIS log discovery and Log Parser planning' {
         $ids = @($config.modules | Where-Object { (Get-IbisModuleGroupName -Module $_) -eq 'IIS logs' } | ForEach-Object { $_.id })
 
         $ids -join ',' | Should Be 'iis-config,iis-logparser'
+    }
+}
+
+Describe 'Ibis IIS Log Parser parts note' {
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $header = "#Software: Microsoft Internet Information Services 10.0`r`n#Version: 1.0`r`n#Date: 2026-11-30 00:00:00`r`n"
+    $fieldsA = "#Fields: date time c-ip cs-uri-stem sc-status`r`n"
+    $fieldsB = "#Fields: date time c-ip cs-uri-stem sc-status time-taken`r`n"
+
+    function New-IbisPartsTestPlan {
+        param([string]$Root, [string]$Hostname = 'WEB01')
+        $serviceFolder = Join-Path $Root 'W3SVC1'
+        New-Item -ItemType Directory -Path $serviceFolder -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $serviceFolder 'u_ex261129.log'), ($header + $fieldsA + "2026-11-29 00:00:01 10.0.0.9 /a 200`r`n"), $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $serviceFolder 'u_ex261130.log'), ($header + $fieldsA + "2026-11-30 00:00:01 10.0.0.9 /b 200`r`n" + $header + $fieldsB + "2026-11-30 06:00:01 10.0.0.9 /x 200 5`r`n2026-11-30 06:00:02 10.0.0.9 /y 200 7`r`n"), $utf8)
+        $location = [pscustomobject]@{ Service = 'W3SVC1'; OutputName = 'W3SVC1'; Path = $serviceFolder; Origin = 'test'; SiteName = 'Default Web Site' }
+        New-IbisIisLogParserServicePlan -Location $location -OutputDirectory (Join-Path $Root 'out') -WorkingDirectory (Join-Path $Root 'out\_Working') -Hostname $Hostname
+    }
+
+    It 'records where each set of columns first appears' {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+
+        try {
+            $plan = New-IbisPartsTestPlan -Root $root
+            $plan.Parts[0].FirstSeenPath | Should Be ([System.IO.Path]::Combine($root, 'W3SVC1\u_ex261129.log'))
+            $plan.Parts[0].FirstSeenLine | Should Be 4
+            $plan.Parts[1].FirstSeenPath | Should Be ([System.IO.Path]::Combine($root, 'W3SVC1\u_ex261130.log'))
+            $plan.Parts[1].FirstSeenLine | Should Be 9
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'writes a note beside the CSVs that explains each part' {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+
+        try {
+            $plan = New-IbisPartsTestPlan -Root $root
+            $partResults = @(
+                [pscustomobject]@{ Part = 1; RowsOutput = 2; Status = 'Completed'; Message = '2 row(s) written.' },
+                [pscustomobject]@{ Part = 2; RowsOutput = 2; Status = 'Completed'; Message = '2 row(s) written.' }
+            )
+            $notePath = Write-IbisIisLogParserPartsNote -Plan $plan -PartResults $partResults -OutputDirectory (Join-Path $root 'out') -Hostname 'WEB01'
+
+            $notePath | Should Be ([System.IO.Path]::Combine($root, 'out\WEB01-IIS-W3SVC1-Parts-Explained.txt'))
+            $text = [System.IO.File]::ReadAllText($notePath)
+            $text | Should Match 'IIS log columns changed: W3SVC1 \(Default Web Site\)'
+            $text | Should Match 'Part 1: WEB01-IIS-W3SVC1\.csv'
+            $text | Should Match 'Part 2: WEB01-IIS-W3SVC1-part2\.csv'
+            $text | Should Match ('First seen: ' + [regex]::Escape([System.IO.Path]::Combine($root, 'W3SVC1\u_ex261130.log')) + ', line 9')
+            $text | Should Match 'Rows: 2 good row\(s\) in the logs; Log Parser wrote 2'
+            $text | Should Match 'Compared with part 1: added time-taken; removed none'
+            $text | Should Match 'No rows are duplicated'
+            $text | Should Match 'WEB01-IIS-LogParser\.json'
+            ($text -replace "`r`n", '') | Should Not Match "`n"
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'names the note without a host prefix when the hostname is blank' {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+
+        try {
+            $plan = New-IbisPartsTestPlan -Root $root -Hostname ''
+            $notePath = Write-IbisIisLogParserPartsNote -Plan $plan -OutputDirectory (Join-Path $root 'out') -Hostname ''
+
+            Split-Path -Path $notePath -Leaf | Should Be 'IIS-W3SVC1-Parts-Explained.txt'
+            [System.IO.File]::ReadAllText($notePath) | Should Match 'Part 2: IIS-W3SVC1-part2\.csv'
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'writes no note when there is only one set of columns' {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        $serviceFolder = Join-Path $root 'W3SVC2'
+        New-Item -ItemType Directory -Path $serviceFolder -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $serviceFolder 'u_ex261130.log'), ($header + $fieldsA + "2026-11-30 00:00:01 10.0.0.9 /a 200`r`n" + $header + $fieldsA + "2026-11-30 05:00:01 10.0.0.9 /b 200`r`n"), $utf8)
+        $location = [pscustomobject]@{ Service = 'W3SVC2'; OutputName = 'W3SVC2'; Path = $serviceFolder; Origin = 'test'; SiteName = '' }
+
+        try {
+            $plan = New-IbisIisLogParserServicePlan -Location $location -OutputDirectory (Join-Path $root 'out') -WorkingDirectory (Join-Path $root 'out\_Working') -Hostname 'WEB01'
+            @($plan.Parts).Count | Should Be 1
+            Write-IbisIisLogParserPartsNote -Plan $plan -OutputDirectory (Join-Path $root 'out') -Hostname 'WEB01' | Should BeNullOrEmpty
+            Test-Path -LiteralPath (Join-Path $root 'out\WEB01-IIS-W3SVC2-Parts-Explained.txt') | Should Be $false
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
     }
 }
