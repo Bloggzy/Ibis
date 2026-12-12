@@ -1,6 +1,6 @@
 # Plan: Log Parser 2.2 and IIS logs in Ibis
 
-Status: draft plan, not implemented. Target release: `v0.8.0` (rolls over from `v0.7.9`).
+Status: implemented in `v0.8.0`. Sections 2 to 9 are the original plan; the test results and the chosen approach in section 4 record what changed during the build.
 
 ## 1. Summary
 

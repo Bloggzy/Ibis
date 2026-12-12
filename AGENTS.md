@@ -6,7 +6,7 @@ Ibis is a Windows PowerShell DFIR orchestration tool. It prepares common forensi
 
 The project is a fresh build from scratch. It utilises proven analyst workflow knowledge, command lines, and edge cases while keeping the implementation maintainable, testable, and extendable.
 
-Current version: `v0.7.9`.
+Current version: `v0.8.0`.
 
 ## Build From Scratch Shape
 
@@ -64,6 +64,8 @@ Expected source paths may include:
 - `Windows\appcompat\Programs`
 - `Windows\System32\sru`
 - `Windows\System32\LogFiles\Sum`
+- `Windows\System32\inetsrv\config`
+- `inetpub\logs\LogFiles`
 - `Users`
 
 Also support Velociraptor upload layouts, including:
@@ -124,6 +126,7 @@ Tool definitions should cover:
 - notes
 - Defender exclusion need/reason
 - post-install quirks such as executable rename, nested layout, or shared EZTools folder handling
+- optional `sha256` for a fixed `downloadUrl`; a mismatch installs nothing
 
 Current tool set includes:
 
@@ -136,6 +139,8 @@ Current tool set includes:
 - NirSoft BrowsingHistoryView.
 - forensic-webhistory.
 - parseusbs.
+- Boobook.
+- Microsoft Log Parser 2.2.
 
 ## Tool Acquisition Rules
 
@@ -150,6 +155,8 @@ Support `.NET` ZIP extraction fallback because `Expand-Archive` can fail when th
 Support `.tar.gz` and `.tgz` with the `tar.exe` that ships with Windows 10 1803 and later, falling back to 7-Zip in two passes.
 
 A GitHub latest-release tool may list several `assetPattern` values. Try them in order, newest name first, so an upstream rename does not stop the download, and say which assets the release actually has when none match. Such a tool may omit `packageType`; `Resolve-IbisToolPackageType` then takes it from the matched asset. A tool with a fixed `downloadUrl` must still declare `packageType`.
+
+Support MSI packages (`packageType` `msi`) with `msiexec /a` (administrative install) into the staging folder: it extracts files only, registers nothing, and needs no admin rights. Build the msiexec command line with `Get-IbisMsiExecArgumentString` and pass it through `Invoke-IbisProcessCapture -ArgumentString`. msiexec needs `PROPERTY="value"`; the usual `"PROPERTY=value"` quoting opens a help window that waits for a click, even with `/qn`. Keep msiexec's time limit. The admin image nests files under `program files\...` beside a copy of the package, so such a tool sets `publishFromExecutableParent`.
 
 Check for partial installs. If files exist but the expected executable is missing, report `Install Incomplete`.
 
@@ -206,7 +213,7 @@ GUI behaviour:
 - Processing modules are dispatched from one place only: the `switch` inside the processing runspace. Do not add a second dispatch path.
 - The Setup tab reads left to right as the order of work: the numbered machine-preparation groups on the left, tool management on the right. PowerShell readiness is first, because nothing else can run until Ibis itself is allowed to. Keep new setup controls in that order.
 - Every module in `config.json` carries a `group`. The Run tab lists modules under that group, in file order, so `config.json` decides both the reading order and the run order. Keep a group contiguous in the file, and keep a module that depends on another in the same group as it.
-- When more than one tool reads the same artefact, each tool gets its own folder beneath one shared parent: `EventLogs\<Tool>`, `WebHistory\<Tool>`, `USB\<Tool>`. Add the parent with a `Get-Ibis<Artefact>ToolOutputDirectory` helper rather than joining the path at each call site.
+- When more than one tool reads the same artefact, each tool gets its own folder beneath one shared parent: `EventLogs\<Tool>`, `WebHistory\<Tool>`, `USB\<Tool>`, `IIS\<Tool>`. Add the parent with a `Get-Ibis<Artefact>ToolOutputDirectory` helper rather than joining the path at each call site.
 - Do not filter modules by a hand-written list of ids. The run filters on `status -eq 'implemented'` from `config.json`, and a test asserts every implemented module has a dispatch case.
 - Give each setup step a status symbol with `Get-IbisSetupStepIndicator`: green tick for ready, amber warning for attention, red for blocked. Build symbols from code points, never as literal characters, because Windows PowerShell reads a script without a byte order mark as ANSI.
 - Warn before an action whose common failure mode is caused by a skipped setup step. Downloading tools without Defender exclusions is the worked example: `Get-IbisToolDownloadReadiness` decides, and the analyst can still continue.
@@ -253,6 +260,8 @@ Within a module, avoid stopping all artefacts because one source, parser, rename
 - Browser History: BrowsingHistoryView with offline `Users` folder; write results beneath `WebHistory\BrowsingHistoryView`.
 - Forensic Webhistory: run with `--date-format iso`; write results beneath `WebHistory\ForensicWebHistory`.
 - ParseUSBs: stage system hives and transaction logs, per-user `NTUSER.dat` hives and logs, user LNK files, and supported USB event logs under `USB\_Working`; clear read-only attributes on the staged copies; accept Velociraptor percent-encoded event log names and stage them under the canonical Windows name; run one staged volume-mode pass only, because explicit hive mode crashes in ParseUSBs 1.8; leave zero-byte event logs out of the staging area, because ParseUSBs memory-maps every log it finds and dies on an empty one, losing the registry and LNK results too; treat "no USB device connections found" as a completed result rather than a failure.
+- IIS Config: copy, never move, `inetsrv\config\*.config`, `inetpub\history`, `web.config` under each web root, .NET `web.config`/`machine.config`, and Failed Request Tracing files into `IIS\Config`, keeping the source-relative path. Read `applicationHost.config` with `Read-IbisXmlDocument` (no DTD processing). Map configured paths with `Resolve-IbisIisEvidencePath`: the source root stands for the system drive, and a path on another drive or a share is a warning, not an error.
+- Log Parser (IIS logs): use `-i:W3C`, never `-i:IISW3C`, which returns no rows for FTP logs or any custom field. Always pass `-oCodepage:65001`. Never hand Log Parser a log Ibis has not checked: `-i:W3C` joins a short row to the next row, pushes extra fields into the last column, keeps the first `#Fields` set for a whole file, and writes no CSV when the last line is cut off, all without an error. Scan with `Get-IbisIisW3CLogScan`; give any file with bad rows or more than one `#Fields` set a fixed copy with `Write-IbisIisW3CFilteredCopy`, which keeps line numbers by writing `#Remark` lines; write one CSV per `#Fields` set; list removed rows in `RejectedRows.csv`; check Log Parser's `Elements output` against the scanner's count. Log Parser's negative exit codes are HRESULTs, not crashes. Log Parser is 32-bit, so send live `System32` paths through `ConvertTo-IbisWow64VisiblePath`.
 
 ## Versioning
 

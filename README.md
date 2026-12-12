@@ -8,7 +8,7 @@ Licensed under the Apache License, Version 2.0. Provided AS IS, without warranti
 
 ## Status
 
-Current version: `v0.7.9`
+Current version: `v0.8.0`
 
 Ibis is pre-1.0 beta software. The current version and default settings are stored in `config.json`, and notable changes are recorded in `CHANGELOG.md`.
 
@@ -108,7 +108,7 @@ Typical workflow:
 - `Setup tools`: tools folder, then a numbered left column of machine preparation steps (PowerShell readiness, Defender exclusions, Windows long paths, runtime prerequisites) and a right column for tool management (tool checks, downloads, install assessments, selected-tool reinstall, guidance, Hayabusa rule updates).
 
 Each setup step carries a status symbol in its title: a green tick when it is ready, an amber warning when it needs attention, and a red mark when it blocks work. The symbols are built from Unicode code points rather than written into the source, because Windows PowerShell reads a script without a byte order mark as ANSI.
-- `Run tools`: source selection, output selection, hostname, module selection, progress, pause/resume, and cancel. Modules are listed under the artefact they read, in three columns: system and registry, Windows Event Logs, then browser history and USB artefacts. The tools that parse the same artefact sit together.
+- `Run tools`: source selection, output selection, hostname, module selection, progress, pause/resume, and cancel. Modules are listed under the artefact they read, in three columns: system and registry; Windows Event Logs and IIS logs; then browser history and USB artefacts. The tools that parse the same artefact sit together.
 - `Settings`: completion notification settings, including the optional audible beep.
 - `Logs`: current session log location with buttons to open the log file or logs folder.
 - `About`: current version, changelog, and the support link.
@@ -127,6 +127,7 @@ Ibis expects the source root to resemble the root of a Windows volume or a prese
 - `Windows\appcompat\Programs`
 - `Windows\System32\sru`
 - `Windows\System32\LogFiles\Sum`
+- `Windows\System32\inetsrv\config` and `inetpub` (IIS)
 - `Users`
 
 Velociraptor collections are also supported where artefacts are stored below uploaded paths such as `uploads\auto\C%3A` and NTFS special files below `uploads\ntfs\%5C%5C.%5CC%3A`.
@@ -167,6 +168,13 @@ C:\Export\HOSTNAME\USB\ParseUSBs\
 C:\Export\HOSTNAME\USB\Boobook\
 ```
 
+IIS results sit beneath one parent folder too:
+
+```text
+C:\Export\HOSTNAME\IIS\Config\
+C:\Export\HOSTNAME\IIS\LogParser\
+```
+
 If the selected output path is already the host folder, Ibis avoids creating duplicate paths such as `HOSTNAME\HOSTNAME`. If the hostname field is blank, Ibis writes directly under the selected output folder and omits the hostname prefix from output filenames.
 
 Most analyst-facing output files use:
@@ -189,6 +197,9 @@ Examples:
 - `USB\ParseUSBs\HOSTNAME-ParseUSBs-usb-info.csv`
 - `USB\ParseUSBs\_Working\HOSTNAME-ParseUSBs-Log.txt`
 - `USB\Boobook\report.html`
+- `IIS\Config\HOSTNAME-IIS-Sites.csv`
+- `IIS\LogParser\HOSTNAME-IIS-W3SVC1.csv`
+- `IIS\LogParser\HOSTNAME-IIS-W3SVC1-RejectedRows.csv`
 
 Intermediate files, rendered SQL, stderr captures, copied hives, and helper outputs are stored under `_Working` folders where practical. Empty Takajo workspaces are removed after processing.
 
@@ -268,6 +279,39 @@ Runs Chainsaw against Windows event logs using bundled rule content. Outputs are
 
 Runs SumECmd against `Windows\System32\LogFiles\Sum`. Timestamp-prefixed SumECmd outputs are renamed into the hostname-based format. These artefacts are normally found on Windows Server systems.
 
+### IIS Config Copy-Out
+
+Copies IIS configuration into `IIS\Config`, keeping each file's original folder path below the source root:
+
+- `applicationHost.config` and the other `.config` files in `Windows\System32\inetsrv\config`. Sites, bindings, log folders, and the global native modules list live here; a malicious IIS module is registered in this file.
+- The IIS config history, `inetpub\history\CFGHISTORY_*`. IIS keeps these copies itself, so they can show when a module, handler, or site was added.
+- Every `web.config` under each site's web root (from `applicationHost.config`) and under `inetpub\wwwroot`, including hidden files.
+- The .NET Framework `web.config` and `machine.config`.
+- Failed Request Tracing files, from `inetpub\logs\FailedReqLogFiles` and any trace folder named in the config.
+
+It also writes `HOSTNAME-IIS-Sites.csv`, with one row per log service: the service folder name (`W3SVC1`, `FTPSVC3`), site id and name, bindings, web root, log format and log folder, and whether the web root and log folder are in this evidence. A site that logs to another drive (for example `D:\IISLogs`) or a share is named in a warning, so you know to collect that volume. Ibis also warns when `applicationHost.config` holds stored credentials. The summary JSON records a SHA-256 for every copied file. Ibis reads the XML with DTD processing turned off. No external tool is used.
+
+### Log Parser (IIS Logs to CSV)
+
+Runs Microsoft Log Parser 2.2 over IIS logs and writes one CSV per service, for example `IIS\LogParser\HOSTNAME-IIS-W3SVC1.csv`. It looks for service folders (`W3SVC`, `FTPSVC`, `SMTPSVC`, and older names such as `MSFTPSVC`) in `inetpub\logs\LogFiles`, in the IIS 6 folder `Windows\System32\LogFiles`, and in any log folder named in `applicationHost.config`, plus `Windows\System32\LogFiles\HTTPERR`.
+
+For a clean folder the command is the one analysts run by hand:
+
+```text
+LogParser.exe "SELECT * INTO 'HOSTNAME-IIS-W3SVC1.csv' FROM '<folder>\u_ex261129.log', ..." -i:W3C -o:CSV -oCodepage:65001 -e:-1 -iCodepage:65001
+```
+
+Log Parser's `-i:W3C` input loses data on damaged logs without an error. It joins a short row to the next row, pushes extra fields into the last column, keeps the first `#Fields` set for a whole file, and writes no CSV at all when the last line is cut off. (`-i:IISW3C` is worse: it returns no rows for FTP logs or any log with a custom field.) So Ibis checks every log first:
+
+- Clean logs are read where they are.
+- A log with bad rows, more than one `#Fields` set, a path over 240 characters, or a `'` in its path gets a fixed copy under `IIS\LogParser\_Working\stage`. Each removed line becomes a `#Remark` line, so the `RowNumber` column still matches the line in the original file. For these rows `LogFilename` points at the fixed copy; the summary JSON maps each copy back to its source.
+- When the `#Fields` set changes, each set gets its own CSV: `HOSTNAME-IIS-W3SVC1.csv`, then `HOSTNAME-IIS-W3SVC1-part2.csv`.
+- Every removed row is listed in `HOSTNAME-IIS-<Service>-RejectedRows.csv` with its file, line number, reason, and text. Broken rows can be worth reading: they are sometimes attack traffic.
+- Zero-byte logs and logs that are not W3C text (IIS native, NCSA, binary) are skipped and listed in the summary JSON.
+- Ibis compares Log Parser's row count with its own count of good rows and warns when they differ.
+
+IIS W3C log dates and times are UTC unless the site was set to use local time for rollover.
+
 ### Browser History
 
 Runs NirSoft BrowsingHistoryView against offline user browser history artefacts. Its results are written beneath `WebHistory\BrowsingHistoryView`.
@@ -310,10 +354,13 @@ Current tool set includes:
 - forensic-webhistory.
 - parseusbs.
 - Boobook.
+- Microsoft Log Parser 2.2.
 
 Ibis supports direct downloads and GitHub latest-release downloads where configured. Installs are staged before publishing to avoid extracting over partial installs. Defender-sensitive tools are staged under their install directory rather than `%TEMP%` where possible, using short `_s\<id>\d` and `_s\<id>\x` staging paths to reduce path-length pressure.
 
 ZIP extraction tries PowerShell `Expand-Archive`, then a .NET fallback, then 7-Zip if `7z.exe` or `7za.exe` is available. `.tar.gz` releases are extracted with the `tar.exe` that ships with Windows 10 1803 and later, falling back to 7-Zip.
+
+MSI packages, such as Log Parser, are unpacked with `msiexec /a` (an administrative install): the files are extracted, nothing is registered, nothing is written to Program Files, and administrator rights are not needed. A tool definition can carry a `sha256`; a download that does not match installs nothing. If you already have Log Parser installed in `C:\Program Files (x86)\Log Parser 2.2`, you can instead copy that folder's contents into `LogParser` under the tools folder.
 
 A tool that uses a GitHub latest-release download may list more than one asset name. Ibis tries them in order and takes the package type from the asset it matched, so an upstream rename or a change of archive format does not break the download. The `Setup tools` tab also includes admin-only controls for the Windows `LongPathsEnabled` registry setting, which may require a restart before every process observes the change.
 
@@ -389,7 +436,7 @@ Windows PowerShell 5.1:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-Location 'C:\Tools\Ibis'; Import-Module .\modules\Ibis.Core.psm1 -Force; Import-Module .\modules\Ibis.Gui.psm1 -Force; Invoke-Pester -Path .\tests -PassThru | Select-Object TotalCount, PassedCount, FailedCount"
 ```
 
-As of `v0.7.9`, both test runs pass with `306` tests.
+As of `v0.8.0`, both test runs pass with `340` tests.
 
 `tests\manual` holds slower whole-module checks that are run by hand rather than as part of the Pester suite. `Verify-ParseUsbContainment.ps1` proves the ParseUSBs module cannot alter source evidence: it builds a synthetic read-only evidence tree, substitutes a stand-in parser that records its command line, runs the module, and compares a SHA-256 and last-write snapshot of the source tree taken before and after. It needs Windows PowerShell 5.1 and no real tools, evidence, or network access.
 
