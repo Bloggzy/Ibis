@@ -1,4 +1,4 @@
-function Get-IbisConfig {
+﻿function Get-IbisConfig {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -564,6 +564,9 @@ function Resolve-IbisToolPackageType {
     }
     if ($path -like '*.zip') {
         return 'zip'
+    }
+    if ($path -like '*.msi') {
+        return 'msi'
     }
 
     'file'
@@ -1175,6 +1178,123 @@ function Expand-IbisTarArchive {
     Expand-IbisArchiveWithSevenZip -LiteralPath $tarFile.FullName -DestinationPath $DestinationPath
 }
 
+function Get-IbisMsiExecArgumentString {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PackagePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetDirectory,
+
+        [Parameter(Mandatory = $true)]
+        [string]$LogPath
+    )
+
+    foreach ($value in @($PackagePath, $TargetDirectory, $LogPath)) {
+        if ($value.Contains('"')) {
+            throw "msiexec path contains a double quote: $value"
+        }
+    }
+
+    # An administrative install (/a) only unpacks the package into TARGETDIR:
+    # nothing is registered, nothing goes to Program Files, and no Programs and
+    # Features entry is made. msiexec needs PROPERTY="value", not the usual
+    # "PROPERTY=value"; given the usual form it opens a help window that waits
+    # for a click, even with /qn. A trailing backslash would escape the closing
+    # quote, so it is removed.
+    $target = $TargetDirectory.TrimEnd('\')
+    '/a "{0}" /qn TARGETDIR="{1}" /L*v "{2}"' -f $PackagePath, $target, $LogPath
+}
+
+function Get-IbisMsiExecExitCodeMessage {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        $ExitCode
+    )
+
+    if ($null -eq $ExitCode) {
+        return 'msiexec gave no exit code.'
+    }
+
+    $code = [int]$ExitCode
+    $meaning = switch ($code) {
+        0 { 'success' }
+        1602 { 'cancelled' }
+        1603 { 'fatal error during installation' }
+        1618 { 'another installation is already in progress; wait for it to finish, then retry' }
+        1619 { 'the package could not be opened; the download may be damaged' }
+        1620 { 'the package is not a valid Windows Installer package' }
+        1639 { 'invalid command line' }
+        3010 { 'success, restart required' }
+        default { $null }
+    }
+
+    $text = 'msiexec exited with {0}' -f (Format-IbisProcessExitCode -ExitCode $code)
+    if ($meaning) {
+        $text = '{0} ({1})' -f $text, $meaning
+    }
+    $text + '.'
+}
+
+function Expand-IbisMsiPackage {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LiteralPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$LogPath,
+
+        # msiexec shows a window that waits for a click on some errors, so it
+        # gets a deadline. A small package unpacks in seconds.
+        [int]$TimeoutSeconds = 600
+    )
+
+    if (-not (Test-Path -LiteralPath $DestinationPath -PathType Container)) {
+        New-Item -ItemType Directory -Path $DestinationPath -Force | Out-Null
+    }
+
+    $msiExecPath = [System.IO.Path]::Combine(${env:SystemRoot}, 'System32', 'msiexec.exe')
+    $argumentString = Get-IbisMsiExecArgumentString -PackagePath $LiteralPath -TargetDirectory $DestinationPath -LogPath $LogPath
+    $result = Invoke-IbisProcessCapture -FilePath $msiExecPath -ArgumentString $argumentString -WorkingDirectory $DestinationPath -TimeoutSeconds $TimeoutSeconds
+
+    if ($result.TimedOut) {
+        throw "msiexec did not finish within $TimeoutSeconds second(s) and was stopped. Log: $LogPath. Command: $($result.CommandLine)"
+    }
+    if ($result.ExitCode -ne 0 -and $result.ExitCode -ne 3010) {
+        throw "Unable to unpack MSI package. $(Get-IbisMsiExecExitCodeMessage -ExitCode $result.ExitCode) Log: $LogPath. Command: $($result.CommandLine)"
+    }
+
+    $result
+}
+
+function Test-IbisFileHash {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LiteralPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ExpectedSha256
+    )
+
+    $expected = $ExpectedSha256.Trim().ToUpperInvariant()
+    $actual = (Get-FileHash -LiteralPath $LiteralPath -Algorithm SHA256).Hash.ToUpperInvariant()
+
+    [pscustomobject]@{
+        Path = $LiteralPath
+        Algorithm = 'SHA256'
+        Expected = $expected
+        Actual = $actual
+        Matches = ($expected -eq $actual)
+    }
+}
+
 function Get-IbisLongPathsEnabled {
     [CmdletBinding()]
     param()
@@ -1653,6 +1773,18 @@ function Get-IbisToolPublishSource {
         return $ExtractDirectory
     }
 
+    # An MSI administrative install mirrors the install tree
+    # (program files\Log Parser 2.2\...) and leaves a copy of the package
+    # beside it. Publish only the folder that holds the executable.
+    if ($ToolDefinition -and $ToolDefinition.publishFromExecutableParent -eq $true -and -not [string]::IsNullOrWhiteSpace([string]$ToolDefinition.executablePath)) {
+        $executableName = Split-Path -Path ([string]$ToolDefinition.executablePath) -Leaf
+        $match = @(Get-ChildItem -LiteralPath $ExtractDirectory -Filter $executableName -File -Recurse -Force -ErrorAction SilentlyContinue |
+            Sort-Object @{ Expression = { $_.FullName.Split('\').Count } }, FullName) | Select-Object -First 1
+        if ($match) {
+            return $match.DirectoryName
+        }
+    }
+
     $items = @(Get-ChildItem -LiteralPath $ExtractDirectory -Force)
     $directories = @($items | Where-Object { $_.PSIsContainer })
     $files = @($items | Where-Object { -not $_.PSIsContainer })
@@ -2006,7 +2138,25 @@ function Invoke-IbisInstallTool {
             Invoke-IbisDownloadFile -Uri $downloadUrl -DestinationPath $downloadPath
             Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId $ToolDefinition.id -ToolName $ToolDefinition.name -Stage 'Downloaded' -Message "Downloaded $downloadFileName." -Index $ProgressIndex -Total $ProgressTotal
 
-            if ($packageType -eq 'zip') {
+            if (-not [string]::IsNullOrWhiteSpace([string]$ToolDefinition.sha256)) {
+                Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId $ToolDefinition.id -ToolName $ToolDefinition.name -Stage 'Verify' -Message "Checking SHA-256 of $downloadFileName." -Index $ProgressIndex -Total $ProgressTotal
+                $hashCheck = Test-IbisFileHash -LiteralPath $downloadPath -ExpectedSha256 ([string]$ToolDefinition.sha256)
+                if (-not $hashCheck.Matches) {
+                    throw "SHA-256 of $downloadFileName does not match the tool definition. Expected $($hashCheck.Expected), got $($hashCheck.Actual). Nothing was installed. The file at $downloadUrl may have changed upstream; check it before updating the definition."
+                }
+            }
+
+            if ($packageType -eq 'msi') {
+                # The msiexec log goes in the tools root, not the workspace,
+                # because the workspace is removed when this step ends and the
+                # log is the only useful evidence when unpacking fails.
+                $msiLogPath = Join-Path $ToolsRoot ($ToolDefinition.id + '-msiexec.log')
+                Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId $ToolDefinition.id -ToolName $ToolDefinition.name -Stage 'Extract' -Message 'Unpacking MSI package (administrative install, nothing is registered).' -Index $ProgressIndex -Total $ProgressTotal
+                $msiResult = Expand-IbisMsiPackage -LiteralPath $downloadPath -DestinationPath $workspace.ExtractDirectory -LogPath $msiLogPath
+                Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId $ToolDefinition.id -ToolName $ToolDefinition.name -Stage 'Command' -Message $msiResult.CommandLine -Index $ProgressIndex -Total $ProgressTotal
+                Remove-Item -LiteralPath $msiLogPath -Force -ErrorAction SilentlyContinue
+            }
+            elseif ($packageType -eq 'zip') {
                 Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId $ToolDefinition.id -ToolName $ToolDefinition.name -Stage 'Extract' -Message 'Extracting ZIP archive.' -Index $ProgressIndex -Total $ProgressTotal
                 Expand-IbisArchive -LiteralPath $downloadPath -DestinationPath $workspace.ExtractDirectory
             }
@@ -3524,6 +3674,12 @@ function Invoke-IbisProcessCapture {
 
         [string[]]$ArgumentList = @(),
 
+        # A command line passed to the process exactly as given. Use it only for
+        # a tool whose parser does not follow the usual Windows quoting rules:
+        # msiexec rejects "PROPERTY=value with spaces" and needs
+        # PROPERTY="value with spaces". When set, ArgumentList is ignored.
+        [string]$ArgumentString,
+
         [string]$WorkingDirectory,
 
         # 0 means wait indefinitely.  Forensic parsers can legitimately run for
@@ -3548,15 +3704,22 @@ function Invoke-IbisProcessCapture {
         $startInfo.WorkingDirectory = $WorkingDirectory
     }
 
-    $quotedArguments = @()
-    foreach ($argument in $ArgumentList) {
-        $quotedArguments += ConvertTo-IbisQuotedArgument -Value $argument
+    if ($PSBoundParameters.ContainsKey('ArgumentString')) {
+        $startInfo.Arguments = $ArgumentString
+        $commandLine = ((ConvertTo-IbisQuotedArgument -Value $FilePath), $ArgumentString) -join ' '
+        $ArgumentList = @($ArgumentString)
     }
-    $startInfo.Arguments = $quotedArguments -join ' '
-    $commandLine = ConvertTo-IbisCommandLine -CommandSpec ([pscustomobject]@{
-        FilePath = $FilePath
-        ArgumentList = @($ArgumentList)
-    })
+    else {
+        $quotedArguments = @()
+        foreach ($argument in $ArgumentList) {
+            $quotedArguments += ConvertTo-IbisQuotedArgument -Value $argument
+        }
+        $startInfo.Arguments = $quotedArguments -join ' '
+        $commandLine = ConvertTo-IbisCommandLine -CommandSpec ([pscustomobject]@{
+            FilePath = $FilePath
+            ArgumentList = @($ArgumentList)
+        })
+    }
 
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $startInfo
@@ -8644,6 +8807,10 @@ Export-ModuleMember -Function Get-IbisSevenZipPath
 Export-ModuleMember -Function Expand-IbisArchive
 Export-ModuleMember -Function Get-IbisTarPath
 Export-ModuleMember -Function Expand-IbisTarArchive
+Export-ModuleMember -Function Get-IbisMsiExecArgumentString
+Export-ModuleMember -Function Get-IbisMsiExecExitCodeMessage
+Export-ModuleMember -Function Expand-IbisMsiPackage
+Export-ModuleMember -Function Test-IbisFileHash
 Export-ModuleMember -Function Get-IbisToolAssetPattern
 Export-ModuleMember -Function Resolve-IbisToolPackageType
 Export-ModuleMember -Function Get-IbisLongPathsEnabled

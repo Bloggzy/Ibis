@@ -4559,3 +4559,130 @@ Describe 'Ibis JLECmd jump list folders' {
         }
     }
 }
+
+Describe 'Ibis MSI tool packages' {
+    It 'detects an msi download' {
+        Resolve-IbisToolPackageType -ToolDefinition ([pscustomobject]@{ }) -DownloadUrl 'https://example.test/LogParser.msi' | Should Be 'msi'
+    }
+
+    It 'defines Log Parser as a hash-checked MSI under the tools root' {
+        $config = Get-IbisConfig -ProjectRoot $projectRoot
+        $tools = @(Get-IbisToolDefinition -ProjectRoot $projectRoot -Config $config)
+        $logParser = Get-IbisToolDefinitionById -ToolDefinitions $tools -Id 'logparser'
+
+        $logParser | Should Not BeNullOrEmpty
+        $logParser.DefinitionError | Should BeNullOrEmpty
+        Resolve-IbisToolPackageType -ToolDefinition $logParser -DownloadUrl $logParser.downloadUrl | Should Be 'msi'
+        $logParser.downloadUrl | Should Match '^https://download\.microsoft\.com/.+/LogParser\.msi$'
+        $logParser.sha256 | Should Match '^[0-9A-F]{64}$'
+        $logParser.publishFromExecutableParent | Should Be $true
+        $logParser.defenderExclusionRecommended | Should BeNullOrEmpty
+        Get-IbisToolExpectedPath -ToolsRoot 'C:\DFIR\Tools' -ToolDefinition $logParser | Should Be 'C:\DFIR\Tools\LogParser\LogParser.exe'
+        Get-IbisToolInstallDirectory -ToolsRoot 'C:\DFIR\Tools' -ToolDefinition $logParser | Should Be 'C:\DFIR\Tools\LogParser'
+    }
+
+    It 'quotes msiexec property values the way msiexec expects' {
+        # msiexec rejects "TARGETDIR=C:\a b" and opens a help window that waits
+        # for a click, so the value is quoted after the equals sign.
+        $arguments = Get-IbisMsiExecArgumentString -PackagePath 'C:\Temp dir\d\LogParser.msi' -TargetDirectory 'C:\Temp dir\x\' -LogPath 'C:\DFIR\Tools\logparser-msiexec.log'
+
+        $arguments | Should Be '/a "C:\Temp dir\d\LogParser.msi" /qn TARGETDIR="C:\Temp dir\x" /L*v "C:\DFIR\Tools\logparser-msiexec.log"'
+    }
+
+    It 'refuses an msiexec path that contains a double quote' {
+        # Pester 3.4 'Should Throw' gave a false failure here under PowerShell 7
+        # in a full run only, so the throw is caught explicitly.
+        $message = $null
+        try {
+            Get-IbisMsiExecArgumentString -PackagePath 'C:\a"b.msi' -TargetDirectory 'C:\x' -LogPath 'C:\x.log' | Out-Null
+        }
+        catch {
+            $message = $_.Exception.Message
+        }
+
+        $message | Should Match 'double quote'
+    }
+
+    It 'passes a raw argument string to the process unchanged' {
+        $cmdPath = [System.IO.Path]::Combine($env:SystemRoot, 'System32', 'cmd.exe')
+        $result = Invoke-IbisProcessCapture -FilePath $cmdPath -ArgumentString '/c echo TARGETDIR="C:\a b"'
+
+        $result.ExitCode | Should Be 0
+        $result.StandardOutput.Trim() | Should Be 'TARGETDIR="C:\a b"'
+        $result.CommandLine | Should Match ([regex]::Escape('/c echo TARGETDIR="C:\a b"') + '$')
+    }
+
+    It 'names common msiexec exit codes' {
+        Get-IbisMsiExecExitCodeMessage -ExitCode 1618 | Should Match 'code 1618 \(another installation is already in progress'
+        Get-IbisMsiExecExitCodeMessage -ExitCode 1639 | Should Match 'invalid command line'
+        Get-IbisMsiExecExitCodeMessage -ExitCode 42 | Should Be 'msiexec exited with code 42.'
+        Get-IbisMsiExecExitCodeMessage -ExitCode $null | Should Be 'msiexec gave no exit code.'
+    }
+
+    It 'checks a file against an expected SHA-256 in any letter case' {
+        $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+        $file = Join-Path $tempRoot 'payload.bin'
+        [System.IO.File]::WriteAllBytes($file, [byte[]](1, 2, 3))
+
+        try {
+            $expected = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            (Test-IbisFileHash -LiteralPath $file -ExpectedSha256 $expected.ToLowerInvariant()).Matches | Should Be $true
+
+            $mismatch = Test-IbisFileHash -LiteralPath $file -ExpectedSha256 ('0' * 64)
+            $mismatch.Matches | Should Be $false
+            $mismatch.Actual | Should Be $expected
+        }
+        finally {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force
+        }
+    }
+
+    It 'publishes only the folder that holds the executable from an MSI administrative image' {
+        $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        $extractRoot = Join-Path $tempRoot 'x'
+        $programRoot = [System.IO.Path]::Combine($extractRoot, 'program files', 'Log Parser 2.2')
+        New-Item -ItemType Directory -Path (Join-Path $programRoot 'Samples\LogParser.exe-not-here') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $programRoot 'LogParser.exe') -Value 'exe'
+        Set-Content -LiteralPath (Join-Path $extractRoot 'LogParser.msi') -Value 'msi'
+        $tool = [pscustomobject]@{ id = 'logparser'; name = 'Log Parser'; executablePath = 'LogParser\LogParser.exe'; publishFromExecutableParent = $true }
+
+        try {
+            Get-IbisToolPublishSource -ExtractDirectory $extractRoot -ToolDefinition $tool | Should Be $programRoot
+
+            Remove-Item -LiteralPath (Join-Path $programRoot 'LogParser.exe') -Force
+            Get-IbisToolPublishSource -ExtractDirectory $extractRoot -ToolDefinition $tool | Should Be $extractRoot
+        }
+        finally {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force
+        }
+    }
+
+    It 'installs nothing when the downloaded file fails its hash check' {
+        $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        $toolsRoot = Join-Path $tempRoot 'Tools'
+        $tool = [pscustomobject]@{
+            id = 'hash-test'
+            name = 'Hash Test'
+            executablePath = 'HashTest\HashTest.exe'
+            installDirectory = 'HashTest'
+            packageType = 'msi'
+            downloadUrl = 'https://example.test/HashTest.msi'
+            sha256 = ('0' * 64)
+        }
+
+        Mock -ModuleName Ibis.Core Invoke-IbisDownloadFile { Set-Content -LiteralPath $DestinationPath -Value 'not the real package' }
+        Mock -ModuleName Ibis.Core Expand-IbisMsiPackage { throw 'Expand-IbisMsiPackage must not run after a hash mismatch.' }
+
+        try {
+            { Invoke-IbisInstallTool -ToolsRoot $toolsRoot -ToolDefinition $tool } | Should Throw 'SHA-256'
+            Assert-MockCalled -ModuleName Ibis.Core Expand-IbisMsiPackage -Times 0 -Exactly
+            Test-Path -LiteralPath (Join-Path $toolsRoot 'HashTest\HashTest.exe') | Should Be $false
+        }
+        finally {
+            if (Test-Path -LiteralPath $tempRoot) {
+                Remove-Item -LiteralPath $tempRoot -Recurse -Force
+            }
+        }
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "logparser",
+  "name": "Microsoft Log Parser 2.2",
+  "executablePath": "LogParser\\LogParser.exe",
+  "installDirectory": "LogParser",
+  "packageType": "msi",
+  "downloadUrl": "https://download.microsoft.com/download/f/f/1/ff1819f9-f702-48a5-bbc7-c9656bc74de8/LogParser.msi",
+  "sha256": "7BBFDFB52A8D92A105ED2FCCDF0E44D8FB2ED49F0358390DD921886C14E9E32C",
+  "publishFromExecutableParent": true,
+  "manualUrl": "https://www.microsoft.com/en-us/download/details.aspx?id=24659",
+  "notes": "Used for converting IIS W3C logs to CSV. Ibis unpacks LogParser.msi (2.2.10) with msiexec /a: nothing is registered, nothing goes to Program Files, and no admin rights are needed. LogParser.exe is a 32-bit command-line tool and does not need LogParser.dll registered. Manual alternative: copy the contents of C:\\Program Files (x86)\\Log Parser 2.2 into the LogParser tools folder."
+}
