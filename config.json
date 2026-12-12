@@ -137,6 +137,14 @@
       "status": "implemented"
     },
     {
+      "id": "iis-logparser",
+      "name": "Log Parser (IIS logs to CSV)",
+      "group": "IIS logs",
+      "hint": "Checks every IIS log, then runs Log Parser 2.2 once per service folder (W3SVC, FTPSVC, SMTPSVC, HTTPERR) to write one CSV per service. Broken rows are left out and listed in a RejectedRows CSV. Log times are UTC by default.",
+      "enabledByDefault": true,
+      "status": "implemented"
+    },
+    {
       "id": "browser-history",
       "name": "BrowsingHistoryView",
       "group": "Browser history",

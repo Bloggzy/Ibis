@@ -132,6 +132,40 @@ Notes:
 - Output: `IIS\LogParser\HOSTNAME-IIS-<Service>.csv`. With a blank hostname: `IIS-<Service>.csv`.
 - An empty CSV with only a header: `Completed With Warnings`.
 
+### Test results: Log Parser 2.2.10 and damaged logs (2026-12-12)
+
+Tested with small hand-made logs. These change the design.
+
+| Case | `-i:W3C` | `-i:IISW3C` |
+|---|---|---|
+| Clean file, spaces and `%3A` in the path, explicit file list | OK | OK |
+| Last line cut short (log copied while IIS was writing) | **Stops. No CSV at all.** `Error: Log row too long`, exit `-2147221020` (`0x800401E4`). `-e:-1` does not help. | Parse error, exit 1, good rows kept |
+| Short broken line in the middle | **No error.** The broken line is joined to the next good line, so that good row is lost. | Parse error, exit 1, row dropped |
+| Extra fields on a line | No error. Extras are joined into the last column. | Parse error, row dropped |
+| `#Fields` changes part way through | **No error.** Keeps the first column set. Later values are joined into the last column (`sc-status` = `200 5`). | OK, fixed IIS column set |
+| FTP log fields (`x-session`, `x-fullpath`) | OK | **0 rows, exit 1.** Whole file lost. |
+| Custom field (`X-Forwarded-For`) | OK | **0 rows, exit 1.** Whole file lost. |
+| `-separator:space` | Same results as the default | n/a |
+
+Conclusions:
+
+- `IISW3C` is not safe: it silently drops every row of a log with a field it does not know, which includes all FTP logs and any site that logs `X-Forwarded-For`.
+- `W3C` is the right input format, but Log Parser alone can lose or corrupt rows without an error. Ibis must check the logs first.
+- Log Parser exit codes are HRESULTs. A negative code such as `0x800401E4` is an error report, not a crash, so `Format-IbisProcessExitCode` must not call it a crash for this tool.
+- An existing CSV is overwritten on a re-run (tested).
+
+### Chosen approach: check, then fix copies (implemented)
+
+The analyst chose this on 2026-12-12.
+
+1. A small C# scanner (`IbisIis.W3CLog`, compiled once per session with `Add-Type`) reads each log as bytes, so nothing is re-encoded. It records every row whose field count does not match the active `#Fields` line, rows before any `#Fields`, rows with NUL bytes, and lines over 1 MB.
+2. Clean files are read where they are.
+3. A file with bad rows, more than one `#Fields` set, a path over 240 characters, or a `'` in its path gets a fixed copy under `_Working\stage\<Service>\part<N>`. Each removed line becomes `#Remark: line removed by Ibis`, so Log Parser's `RowNumber` still matches the line number in the source file.
+4. One CSV per `#Fields` set: `HOSTNAME-IIS-W3SVC1.csv`, then `HOSTNAME-IIS-W3SVC1-part2.csv`.
+5. Bad rows go to `HOSTNAME-IIS-<Service>-RejectedRows.csv` (source file, line number, reason, text; first 1000 per file).
+6. Ibis compares Log Parser's `Elements output` with its own count of good rows, and warns on a mismatch.
+7. `-oCodepage:65001` is always passed, because without it non-ASCII text such as `é` is damaged in the CSV.
+
 ### Edge cases to handle
 
 - **32-bit file system redirection.** `LogParser.exe` is 32-bit. If the source root is the live `C:\`, a 32-bit process that reads `C:\Windows\System32\LogFiles\HTTPERR` is redirected to `SysWOW64`. Mounted images on other letters are not affected. When the source is the live system drive, read through `C:\Windows\Sysnative\...` or stage a copy first.

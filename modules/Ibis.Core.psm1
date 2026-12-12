@@ -8887,6 +8887,969 @@ function Invoke-IbisIisConfig {
     }
 }
 
+$script:IbisIisW3CSource = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace IbisIis
+{
+    public class W3CBadRow
+    {
+        public long LineNumber;
+        public string Reason;
+        public string Text;
+    }
+
+    public class W3CSegment
+    {
+        public string Signature;
+        public long FieldsLine;
+        public long RowCount;
+    }
+
+    public class W3CScanResult
+    {
+        public string Path;
+        public bool IsW3C;
+        public long LineCount;
+        public long DataRowCount;
+        public long BadRowCount;
+        public bool EndsWithNewline;
+        public List<W3CBadRow> BadRows = new List<W3CBadRow>();
+        public List<W3CSegment> Segments = new List<W3CSegment>();
+
+        public string[] Signatures
+        {
+            get
+            {
+                List<string> list = new List<string>();
+                foreach (W3CSegment segment in Segments)
+                {
+                    if (segment.RowCount > 0 && !list.Contains(segment.Signature)) { list.Add(segment.Signature); }
+                }
+                return list.ToArray();
+            }
+        }
+
+        public long RowCountFor(string signature)
+        {
+            long total = 0;
+            foreach (W3CSegment segment in Segments)
+            {
+                if (segment.Signature == signature) { total += segment.RowCount; }
+            }
+            return total;
+        }
+
+        public bool NeedsRepair
+        {
+            get { return BadRowCount > 0 || Signatures.Length > 1; }
+        }
+    }
+
+    // Reads and checks IIS W3C logs byte by byte, so no text is re-encoded.
+    // Log Parser 2.2 joins a short row to the next row, pushes extra fields
+    // into the last column, keeps the first #Fields set for the whole file,
+    // and stops with no output on a cut-off last row. This class finds those
+    // rows so Ibis can leave them out of a working copy and report them.
+    public static class W3CLog
+    {
+        public const int MaxLineBytes = 1048576;
+        public const string RemovedLine = "#Remark: line removed by Ibis";
+
+        private class Line
+        {
+            public byte[] Bytes;
+            public bool Oversize;
+            public bool HadNewline;
+        }
+
+        private static IEnumerable<Line> ReadLines(Stream stream)
+        {
+            MemoryStream current = new MemoryStream();
+            bool oversize = false;
+            byte[] buffer = new byte[65536];
+            int read;
+            while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                int start = 0;
+                for (int i = 0; i < read; i++)
+                {
+                    if (buffer[i] != (byte)'\n') { continue; }
+                    Append(current, buffer, start, i - start, ref oversize);
+                    yield return Finish(current, oversize, true);
+                    current = new MemoryStream();
+                    oversize = false;
+                    start = i + 1;
+                }
+                Append(current, buffer, start, read - start, ref oversize);
+            }
+            if (current.Length > 0 || oversize)
+            {
+                yield return Finish(current, oversize, false);
+            }
+        }
+
+        private static void Append(MemoryStream current, byte[] buffer, int offset, int count, ref bool oversize)
+        {
+            if (count <= 0) { return; }
+            long room = MaxLineBytes - current.Length;
+            if (room <= 0) { oversize = true; return; }
+            if (count > room) { oversize = true; count = (int)room; }
+            current.Write(buffer, offset, count);
+        }
+
+        private static Line Finish(MemoryStream current, bool oversize, bool hadNewline)
+        {
+            byte[] bytes = current.ToArray();
+            if (bytes.Length > 0 && bytes[bytes.Length - 1] == (byte)'\r')
+            {
+                Array.Resize(ref bytes, bytes.Length - 1);
+            }
+            Line line = new Line();
+            line.Bytes = bytes;
+            line.Oversize = oversize;
+            line.HadNewline = hadNewline;
+            return line;
+        }
+
+        private static int ContentStart(byte[] bytes, long lineNumber)
+        {
+            if (lineNumber == 1 && bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) { return 3; }
+            return 0;
+        }
+
+        private static bool IsBlank(byte[] bytes, int start)
+        {
+            for (int i = start; i < bytes.Length; i++)
+            {
+                if (bytes[i] != (byte)' ' && bytes[i] != (byte)'\t') { return false; }
+            }
+            return true;
+        }
+
+        private static string FieldsSignature(byte[] bytes, int start)
+        {
+            string text = Encoding.UTF8.GetString(bytes, start, bytes.Length - start);
+            if (!text.StartsWith("#Fields:", StringComparison.OrdinalIgnoreCase)) { return null; }
+            string[] names = text.Substring(8).Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            return string.Join(" ", names);
+        }
+
+        private static int CountFields(byte[] bytes, int start)
+        {
+            int count = 1;
+            for (int i = start; i < bytes.Length; i++)
+            {
+                if (bytes[i] == (byte)' ') { count++; }
+            }
+            return count;
+        }
+
+        private static bool HasNul(byte[] bytes)
+        {
+            return Array.IndexOf(bytes, (byte)0) >= 0;
+        }
+
+        // Returns null for a good row, otherwise the reason it is bad.
+        private static string CheckRow(Line line, int start, string signature, int fieldCount)
+        {
+            if (line.Oversize) { return "line longer than 1 MB"; }
+            if (HasNul(line.Bytes)) { return "contains NUL bytes (often a log cut off by a crash or power loss)"; }
+            if (signature == null) { return "row before any #Fields directive"; }
+            int count = CountFields(line.Bytes, start);
+            if (count != fieldCount)
+            {
+                string reason = count + " fields, expected " + fieldCount;
+                if (!line.HadNewline) { reason += " (last line of the file, cut off)"; }
+                return reason;
+            }
+            return null;
+        }
+
+        private static string Preview(byte[] bytes)
+        {
+            int length = Math.Min(bytes.Length, 1000);
+            string text = Encoding.UTF8.GetString(bytes, 0, length).Replace("\0", "\\0");
+            if (bytes.Length > length) { text += "..."; }
+            return text;
+        }
+
+        public static W3CScanResult Scan(string path, int maxBadRowsKept)
+        {
+            W3CScanResult result = new W3CScanResult();
+            result.Path = path;
+            string signature = null;
+            int fieldCount = 0;
+            W3CSegment segment = null;
+            bool sawContent = false;
+            long lineNumber = 0;
+
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
+            {
+                foreach (Line line in ReadLines(stream))
+                {
+                    lineNumber++;
+                    result.EndsWithNewline = line.HadNewline;
+                    int start = ContentStart(line.Bytes, lineNumber);
+                    if (!line.Oversize && IsBlank(line.Bytes, start)) { continue; }
+
+                    if (!sawContent)
+                    {
+                        sawContent = true;
+                        result.IsW3C = line.Bytes.Length > start && line.Bytes[start] == (byte)'#';
+                        if (!result.IsW3C) { break; }
+                    }
+
+                    if (!line.Oversize && line.Bytes.Length > start && line.Bytes[start] == (byte)'#')
+                    {
+                        string fields = FieldsSignature(line.Bytes, start);
+                        if (fields != null)
+                        {
+                            signature = fields;
+                            fieldCount = fields.Length == 0 ? 0 : fields.Split(' ').Length;
+                            segment = new W3CSegment();
+                            segment.Signature = signature;
+                            segment.FieldsLine = lineNumber;
+                            result.Segments.Add(segment);
+                        }
+                        continue;
+                    }
+
+                    string reason = CheckRow(line, start, signature, fieldCount);
+                    if (reason == null)
+                    {
+                        result.DataRowCount++;
+                        segment.RowCount++;
+                        continue;
+                    }
+
+                    result.BadRowCount++;
+                    if (result.BadRows.Count < maxBadRowsKept)
+                    {
+                        W3CBadRow bad = new W3CBadRow();
+                        bad.LineNumber = lineNumber;
+                        bad.Reason = reason;
+                        bad.Text = Preview(line.Bytes);
+                        result.BadRows.Add(bad);
+                    }
+                }
+            }
+
+            result.LineCount = lineNumber;
+            return result;
+        }
+
+        // Writes a copy that Log Parser can read safely: every line stays on
+        // its own line number, so Log Parser's RowNumber still matches the
+        // source file. Rows that are bad, or that belong to another #Fields
+        // set, become a #Remark line. Returns the number of rows kept.
+        public static long WriteFilteredCopy(string sourcePath, string destinationPath, string keepSignature)
+        {
+            byte[] removed = Encoding.ASCII.GetBytes(RemovedLine);
+            byte[] newline = new byte[] { (byte)'\r', (byte)'\n' };
+            string signature = null;
+            int fieldCount = 0;
+            long lineNumber = 0;
+            long kept = 0;
+
+            using (FileStream input = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
+            using (FileStream output = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.Read, 65536))
+            {
+                foreach (Line line in ReadLines(input))
+                {
+                    lineNumber++;
+                    int start = ContentStart(line.Bytes, lineNumber);
+                    byte[] write = line.Bytes;
+
+                    if (line.Oversize)
+                    {
+                        write = removed;
+                    }
+                    else if (IsBlank(line.Bytes, start))
+                    {
+                        write = line.Bytes;
+                    }
+                    else if (line.Bytes.Length > start && line.Bytes[start] == (byte)'#')
+                    {
+                        string fields = FieldsSignature(line.Bytes, start);
+                        if (fields != null)
+                        {
+                            signature = fields;
+                            fieldCount = fields.Length == 0 ? 0 : fields.Split(' ').Length;
+                            if (signature != keepSignature) { write = removed; }
+                        }
+                    }
+                    else if (signature == keepSignature && CheckRow(line, start, signature, fieldCount) == null)
+                    {
+                        kept++;
+                    }
+                    else
+                    {
+                        write = removed;
+                    }
+
+                    output.Write(write, 0, write.Length);
+                    output.Write(newline, 0, newline.Length);
+                }
+            }
+
+            return kept;
+        }
+    }
+}
+'@
+
+function Initialize-IbisIisW3CLogType {
+    [CmdletBinding()]
+    param()
+
+    # Types live for the whole process, so compile once per session.
+    if (-not ('IbisIis.W3CLog' -as [type])) {
+        Add-Type -TypeDefinition $script:IbisIisW3CSource -Language CSharp
+    }
+}
+
+function Get-IbisIisW3CLogScan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LiteralPath,
+
+        [int]$MaxBadRowsKept = 1000
+    )
+
+    Initialize-IbisIisW3CLogType
+    [IbisIis.W3CLog]::Scan($LiteralPath, $MaxBadRowsKept)
+}
+
+function Write-IbisIisW3CFilteredCopy {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourcePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Signature
+    )
+
+    Initialize-IbisIisW3CLogType
+    $parent = Split-Path -Path $DestinationPath -Parent
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    [IbisIis.W3CLog]::WriteFilteredCopy($SourcePath, $DestinationPath, $Signature)
+}
+
+function ConvertTo-IbisWow64VisiblePath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    # Log Parser is 32-bit. On 64-bit Windows a 32-bit process that opens
+    # C:\Windows\System32\... is silently sent to SysWOW64, so a live system
+    # drive used as the source would show the wrong folder. Sysnative is the
+    # alias a 32-bit process uses to reach the real System32. Evidence on any
+    # other drive letter is not affected.
+    if (-not [Environment]::Is64BitOperatingSystem -or [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+        return $Path
+    }
+
+    $system32 = [System.IO.Path]::Combine($env:SystemRoot, 'System32') + '\'
+    if ($Path.StartsWith($system32, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return [System.IO.Path]::Combine($env:SystemRoot, 'Sysnative') + '\' + $Path.Substring($system32.Length)
+    }
+
+    $Path
+}
+
+function Get-IbisIisLogLocation {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourceRoot,
+
+        [AllowNull()]
+        [object]$ApplicationHostSummary
+    )
+
+    $servicePattern = '^(W3SVC|FTPSVC|MSFTPSVC|SMTPSVC|NNTPSVC)\d*$'
+    $locations = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    $offEvidence = @()
+    $siteByService = @{}
+    $roots = @(
+        [pscustomobject]@{ Path = [System.IO.Path]::Combine($SourceRoot, 'inetpub\logs\LogFiles'); Origin = 'Default IIS log folder' },
+        [pscustomobject]@{ Path = [System.IO.Path]::Combine($SourceRoot, 'Windows\System32\LogFiles'); Origin = 'Legacy IIS 6 log folder' }
+    )
+
+    $add = {
+        param([string]$Path, [string]$Origin, [string]$SiteName)
+        if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return }
+        $key = $Path.TrimEnd('\').ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { return }
+        $seen[$key] = $true
+        $service = Split-Path -Path $Path.TrimEnd('\') -Leaf
+        $locations.Add([pscustomobject]@{ Service = $service; OutputName = $service; Path = $Path.TrimEnd('\'); Origin = $Origin; SiteName = $SiteName })
+    }
+
+    if ($null -ne $ApplicationHostSummary) {
+        foreach ($site in @($ApplicationHostSummary.Sites)) {
+            $siteByService[[string]$site.Service] = [string]$site.SiteName
+            if ($site.LogFolderInEvidence) {
+                & $add $site.LogFolderEvidence 'applicationHost.config' $site.SiteName
+                $roots += [pscustomobject]@{ Path = (Split-Path -Path $site.LogFolderEvidence -Parent); Origin = 'Log folder named in applicationHost.config' }
+            }
+            else {
+                $offEvidence += $site
+            }
+        }
+    }
+
+    # Also list every service folder beside the configured ones, so logs of a
+    # site that was later deleted from the config are not missed.
+    $rootSeen = @{}
+    foreach ($root in $roots) {
+        $rootKey = $root.Path.TrimEnd('\').ToLowerInvariant()
+        if ($rootSeen.ContainsKey($rootKey)) { continue }
+        $rootSeen[$rootKey] = $true
+        if (-not (Test-Path -LiteralPath $root.Path -PathType Container)) { continue }
+        foreach ($directory in @(Get-ChildItem -LiteralPath $root.Path -Directory -Force -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            if ($directory.Name -notmatch $servicePattern) { continue }
+            & $add $directory.FullName $root.Origin $siteByService[$directory.Name]
+        }
+    }
+
+    & $add ([System.IO.Path]::Combine($SourceRoot, 'Windows\System32\LogFiles\HTTPERR')) 'HTTP.sys error log folder' ''
+
+    # Two folders can share a name, for example W3SVC1 in both the IIS 6 and
+    # the current folder after an upgrade. Each still needs its own CSV.
+    $nameCount = @{}
+    foreach ($location in $locations) {
+        $nameKey = $location.Service.ToUpperInvariant()
+        if ($nameCount.ContainsKey($nameKey)) {
+            $nameCount[$nameKey]++
+            $location.OutputName = '{0}-{1}' -f $location.Service, $nameCount[$nameKey]
+        }
+        else {
+            $nameCount[$nameKey] = 1
+        }
+    }
+
+    [pscustomobject]@{
+        Locations = $locations.ToArray()
+        OffEvidence = @($offEvidence)
+    }
+}
+
+function Get-IbisLogParserArgumentList {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$InputPaths,
+
+        [switch]$Utf8Input
+    )
+
+    # -i:W3C, not -i:IISW3C: IISW3C returns no rows at all for a log with a
+    # field it does not know, which includes every FTP log and any site that
+    # logs a custom field such as X-Forwarded-For. -oCodepage:65001 keeps
+    # non-ASCII text intact in the CSV. -e:-1 keeps going past parse errors.
+    $from = (@($InputPaths | ForEach-Object { "'" + $_ + "'" })) -join ', '
+    $arguments = @("SELECT * INTO '$OutputPath' FROM $from", '-i:W3C', '-o:CSV', '-oCodepage:65001', '-e:-1')
+    if ($Utf8Input) {
+        $arguments += '-iCodepage:65001'
+    }
+
+    $arguments
+}
+
+function Get-IbisLogParserExitCodeMessage {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        $ExitCode
+    )
+
+    if ($null -eq $ExitCode) {
+        return 'Log Parser gave no exit code.'
+    }
+
+    $code = [int]$ExitCode
+    if ($code -eq 0) { return 'Log Parser completed.' }
+    if ($code -eq 1) { return 'Log Parser completed with parse errors (exit code 1).' }
+    if ($code -lt 0) {
+        # Log Parser returns a COM error code (HRESULT), not a crash code.
+        $hex = '0x{0:X8}' -f ([uint32]('0x{0:X8}' -f $code))
+        return "Log Parser stopped with error $hex. This is an error report from Log Parser, not a crash."
+    }
+
+    "Log Parser exited with code $code."
+}
+
+function ConvertFrom-IbisLogParserOutput {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$Text
+    )
+
+    $value = [string]$Text
+    $processed = [regex]::Match($value, 'Elements processed:\s*(\d+)')
+    $output = [regex]::Match($value, 'Elements output:\s*(\d+)')
+    $parseErrors = [regex]::Match($value, '(\d+) parse errors? occurred')
+    $errorLines = @($value -split "`r?`n" | Where-Object { $_ -match '^\s*(Error|WARNING):' -or $_ -match '^\s*LogFile ' } | ForEach-Object { $_.Trim() })
+
+    [pscustomobject]@{
+        ElementsProcessed = if ($processed.Success) { [long]$processed.Groups[1].Value } else { $null }
+        ElementsOutput = if ($output.Success) { [long]$output.Groups[1].Value } else { $null }
+        ParseErrorCount = if ($parseErrors.Success) { [long]$parseErrors.Groups[1].Value } else { 0 }
+        ErrorText = ($errorLines -join ' ')
+    }
+}
+
+function New-IbisIisLogParserServicePlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$Location,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputDirectory,
+
+        [Parameter(Mandatory = $true)]
+        [string]$WorkingDirectory,
+
+        [AllowEmptyString()]
+        [string]$Hostname = '',
+
+        [int]$MaxCommandLength = 30000,
+
+        [int]$MaxInputPathLength = 240,
+
+        [int]$MaxBadRowsKeptPerFile = 1000
+    )
+
+    # Checks every log in one service folder, then plans one Log Parser run per
+    # #Fields set. Clean files are read where they are. A file with bad rows,
+    # more than one #Fields set, or a path Log Parser cannot open gets a fixed
+    # copy under _Working (this function writes those copies).
+    $files = @(Get-ChildItem -LiteralPath $Location.Path -Filter '*.log' -File -Force -ErrorAction SilentlyContinue | Sort-Object Name)
+    $excluded = @()
+    $scans = @()
+    $badRows = New-Object System.Collections.Generic.List[object]
+    $badRowTotal = 0
+    $badRowsNotListed = 0
+
+    foreach ($file in $files) {
+        if ($file.Length -eq 0) {
+            $excluded += [pscustomobject]@{ SourcePath = $file.FullName; Reason = 'Zero-byte file.' }
+            continue
+        }
+
+        try {
+            $scan = Get-IbisIisW3CLogScan -LiteralPath $file.FullName -MaxBadRowsKept $MaxBadRowsKeptPerFile
+        }
+        catch {
+            $excluded += [pscustomobject]@{ SourcePath = $file.FullName; Reason = "Could not be read: $($_.Exception.Message)" }
+            continue
+        }
+
+        if (-not $scan.IsW3C) {
+            $excluded += [pscustomobject]@{ SourcePath = $file.FullName; Reason = 'Not W3C text: the first line does not start with #. IIS native, NCSA and binary logs are not parsed.' }
+            continue
+        }
+
+        $badRowTotal += $scan.BadRowCount
+        $badRowsNotListed += ($scan.BadRowCount - $scan.BadRows.Count)
+        foreach ($badRow in $scan.BadRows) {
+            $badRows.Add([pscustomobject]@{ SourceFile = $file.FullName; LineNumber = $badRow.LineNumber; Reason = $badRow.Reason; Text = $badRow.Text })
+        }
+
+        if ($scan.Signatures.Length -eq 0) {
+            $reason = 'No data rows.'
+            if ($scan.BadRowCount -gt 0) { $reason = "No usable data rows; $($scan.BadRowCount) bad row(s) listed in the rejected rows file." }
+            $excluded += [pscustomobject]@{ SourcePath = $file.FullName; Reason = $reason }
+            continue
+        }
+
+        $scans += $scan
+    }
+
+    $signatures = @()
+    foreach ($scan in $scans) {
+        foreach ($signature in $scan.Signatures) {
+            if ($signatures -notcontains $signature) { $signatures += $signature }
+        }
+    }
+
+    $utf8Input = ($Location.Service -eq 'HTTPERR') -or (@($scans | Where-Object { (Split-Path -Path $_.Path -Leaf) -like 'u_*' }).Count -gt 0)
+    $parts = @()
+    for ($index = 0; $index -lt $signatures.Count; $index++) {
+        $partNumber = $index + 1
+        $signature = $signatures[$index]
+        $nameSuffix = if ($partNumber -gt 1) { '-part{0}' -f $partNumber } else { '' }
+        $outputPath = Join-Path $OutputDirectory (New-IbisHostPrefixedFileName -Hostname $Hostname -Suffix ('IIS-{0}{1}.csv' -f $Location.OutputName, $nameSuffix))
+        $stageDirectory = [System.IO.Path]::Combine($WorkingDirectory, 'stage', $Location.OutputName, ('part{0}' -f $partNumber))
+        $members = @($scans | Where-Object { $_.RowCountFor($signature) -gt 0 })
+
+        $inputs = @()
+        $staged = @()
+        $stagedPaths = @{}
+        foreach ($member in $members) {
+            $visiblePath = ConvertTo-IbisWow64VisiblePath -Path $member.Path
+            $reasons = @()
+            if ($member.BadRowCount -gt 0) { $reasons += 'bad rows left out' }
+            if ($member.Signatures.Length -gt 1) { $reasons += 'more than one #Fields set' }
+            if ($visiblePath.Length -gt $MaxInputPathLength) { $reasons += 'path too long for Log Parser' }
+            if ($visiblePath.Contains("'")) { $reasons += 'path contains a single quote' }
+
+            if ($reasons.Count -gt 0) {
+                $stagedPath = Join-Path $stageDirectory (Split-Path -Path $member.Path -Leaf)
+                $rowsKept = Write-IbisIisW3CFilteredCopy -SourcePath $member.Path -DestinationPath $stagedPath -Signature $signature
+                $staged += [pscustomobject]@{ SourcePath = $member.Path; StagedPath = $stagedPath; RowsKept = $rowsKept; Reason = ($reasons -join '; ') }
+                $stagedPaths[$member.Path] = $true
+                $inputs += $stagedPath
+            }
+            else {
+                $inputs += $visiblePath
+            }
+        }
+
+        # A long list of files does not fit on one command line. Then every
+        # file of this part goes into the stage folder and Log Parser reads it
+        # with a wildcard.
+        $commandLength = $outputPath.Length + 120
+        foreach ($inputPath in $inputs) { $commandLength += $inputPath.Length + 4 }
+        if ($commandLength -gt $MaxCommandLength) {
+            foreach ($member in $members) {
+                if ($stagedPaths.ContainsKey($member.Path)) { continue }
+                $stagedPath = Join-Path $stageDirectory (Split-Path -Path $member.Path -Leaf)
+                $rowsKept = Write-IbisIisW3CFilteredCopy -SourcePath $member.Path -DestinationPath $stagedPath -Signature $signature
+                $staged += [pscustomobject]@{ SourcePath = $member.Path; StagedPath = $stagedPath; RowsKept = $rowsKept; Reason = 'too many files for one command line' }
+            }
+            $inputs = @(Join-Path $stageDirectory '*.log')
+        }
+
+        $expectedRows = 0
+        foreach ($member in $members) { $expectedRows += $member.RowCountFor($signature) }
+
+        $parts += [pscustomobject]@{
+            Part = $partNumber
+            Fields = $signature
+            OutputPath = $outputPath
+            SourceFiles = @($members | ForEach-Object { $_.Path })
+            InputPaths = @($inputs)
+            StagedFiles = @($staged)
+            ExpectedRows = $expectedRows
+            ArgumentList = @(Get-IbisLogParserArgumentList -OutputPath $outputPath -InputPaths $inputs -Utf8Input:$utf8Input)
+        }
+    }
+
+    [pscustomobject]@{
+        Service = $Location.Service
+        OutputName = $Location.OutputName
+        SourcePath = $Location.Path
+        Origin = $Location.Origin
+        SiteName = $Location.SiteName
+        LogFileCount = $files.Count
+        UsableFileCount = $scans.Count
+        ExcludedFiles = @($excluded)
+        BadRowCount = $badRowTotal
+        BadRowsNotListed = $badRowsNotListed
+        BadRows = $badRows.ToArray()
+        Utf8Input = [bool]$utf8Input
+        Parts = @($parts)
+    }
+}
+
+function Invoke-IbisIisLogParser {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ToolsRoot,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [object[]]$ToolDefinitions,
+
+        [Parameter(Mandatory = $true)]
+        [string]$SourceRoot,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputRoot,
+
+        [string]$Hostname = 'HOST',
+
+        [string]$ProgressPath,
+
+        [int]$ProgressIndex = 0,
+
+        [int]$ProgressTotal = 0
+    )
+
+    $moduleName = 'Log Parser (IIS logs to CSV)'
+    $safeHost = ConvertTo-IbisSafeFileName -Value $Hostname -DefaultValue ''
+    $hostOutputRoot = Get-IbisHostOutputRoot -OutputRoot $OutputRoot -Hostname $safeHost
+    $outputDirectory = Get-IbisIisToolOutputDirectory -OutputRoot $OutputRoot -Hostname $safeHost -ToolFolder 'LogParser'
+    $workingsDirectory = Join-Path $outputDirectory '_Working'
+    $applicationHostPath = [System.IO.Path]::Combine((Get-IbisIisConfigPath -SourceRoot $SourceRoot), 'applicationHost.config')
+
+    $warnings = @()
+    $applicationHost = $null
+    if (Test-Path -LiteralPath $applicationHostPath -PathType Leaf) {
+        try {
+            $applicationHost = Get-IbisIisApplicationHostSummary -ApplicationHostConfigPath $applicationHostPath -SourceRoot $SourceRoot
+        }
+        catch {
+            $warnings += "applicationHost.config could not be read as XML, so only the default log folders were searched: $($_.Exception.Message)"
+        }
+    }
+
+    $discovery = Get-IbisIisLogLocation -SourceRoot $SourceRoot -ApplicationHostSummary $applicationHost
+    foreach ($site in @($discovery.OffEvidence)) {
+        $warnings += "$($site.Service) ($($site.SiteName)) logs to $($site.LogFolder). $($site.LogFolderNote)"
+    }
+
+    $locations = @($discovery.Locations | Where-Object {
+        @(Get-ChildItem -LiteralPath $_.Path -Filter '*.log' -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }).Count -gt 0
+    })
+
+    if ($locations.Count -eq 0) {
+        $message = 'No IIS log files were found (W3SVC, FTPSVC, SMTPSVC or HTTPERR folders with .log files).'
+        if ($warnings.Count -gt 0) { $message = "$message $($warnings -join ' ')" }
+        return [pscustomobject]@{
+            ModuleId = 'iis-logparser'
+            Status = 'Skipped'
+            SourceDirectory = $SourceRoot
+            HostOutputRoot = $hostOutputRoot
+            OutputDirectory = $outputDirectory
+            JsonPath = $null
+            Message = $message
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $workingsDirectory)) { New-Item -ItemType Directory -Path $workingsDirectory -Force | Out-Null }
+    $summaryPath = Join-Path $workingsDirectory (New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'IIS-LogParser.json')
+
+    $toolPath = $null
+    $toolMessage = $null
+    $tool = Get-IbisToolDefinitionById -ToolDefinitions $ToolDefinitions -Id 'logparser'
+    if ($null -eq $tool) {
+        $toolMessage = 'Log Parser is not configured (tools\logparser.json is missing).'
+    }
+    else {
+        $toolPath = Get-IbisToolExpectedPath -ToolsRoot $ToolsRoot -ToolDefinition $tool
+        if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) {
+            $toolMessage = "Log Parser is missing at: $toolPath. Use Download Missing Tools on the Setup tools tab."
+        }
+    }
+
+    $serviceResults = @()
+    if ($toolMessage) {
+        foreach ($location in $locations) {
+            $serviceResults += [pscustomobject]@{ Service = $location.Service; SourcePath = $location.Path; Status = 'Failed'; Message = $toolMessage }
+        }
+    }
+    else {
+        $serviceIndex = 0
+        foreach ($location in $locations) {
+            $serviceIndex++
+            $label = '{0} ({1} of {2})' -f $location.Service, $serviceIndex, $locations.Count
+            if (Test-IbisProcessCancellationRequested) {
+                $serviceResults += [pscustomobject]@{ Service = $location.Service; SourcePath = $location.Path; Status = 'Cancelled'; Message = 'Not run: the analyst cancelled the run.' }
+                continue
+            }
+
+            Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'iis-logparser' -ToolName $moduleName -Stage 'IIS service' -Message "${label}: checking log files in $($location.Path)" -Index $ProgressIndex -Total $ProgressTotal -Status 'Info'
+            try {
+                $plan = New-IbisIisLogParserServicePlan -Location $location -OutputDirectory $outputDirectory -WorkingDirectory $workingsDirectory -Hostname $safeHost
+            }
+            catch {
+                $serviceResults += [pscustomobject]@{ Service = $location.Service; SourcePath = $location.Path; Status = 'Failed'; Message = "Could not check the log files: $($_.Exception.Message)" }
+                Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'iis-logparser' -ToolName $moduleName -Stage 'IIS service' -Message "${label}: Failed - could not check the log files." -Index $ProgressIndex -Total $ProgressTotal -Status 'Failed'
+                continue
+            }
+
+            $rejectedRowsPath = $null
+            if ($plan.BadRows.Count -gt 0) {
+                $rejectedRowsPath = Join-Path $outputDirectory (New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix ('IIS-{0}-RejectedRows.csv' -f $plan.OutputName))
+                $csvOptions = @{ LiteralPath = $rejectedRowsPath; Encoding = 'UTF8' }
+                if ($PSVersionTable.PSVersion.Major -lt 6) { $csvOptions['NoTypeInformation'] = $true }
+                $plan.BadRows | Select-Object SourceFile, LineNumber, Reason, Text | Export-Csv @csvOptions
+            }
+
+            $partResults = @()
+            foreach ($part in $plan.Parts) {
+                if (Test-IbisProcessCancellationRequested) {
+                    $partResults += [pscustomobject]@{ Part = $part.Part; OutputPath = $part.OutputPath; Status = 'Cancelled'; Message = 'Not run: the analyst cancelled the run.' }
+                    continue
+                }
+
+                $processResult = Invoke-IbisProcessCapture -FilePath $toolPath -ArgumentList $part.ArgumentList -WorkingDirectory (Split-Path -Path $toolPath -Parent)
+                $stats = ConvertFrom-IbisLogParserOutput -Text ($processResult.StandardOutput + [Environment]::NewLine + $processResult.StandardError)
+                $exitMessage = Get-IbisLogParserExitCodeMessage -ExitCode $processResult.ExitCode
+                $partStatus = 'Completed'
+                $partMessage = '{0} row(s) written.' -f $stats.ElementsOutput
+                $savedOutput = @()
+                $moved = $null
+
+                if ($processResult.Cancelled) {
+                    $partStatus = 'Cancelled'
+                    $partMessage = 'Stopped: the analyst cancelled the run.'
+                }
+                elseif ($processResult.ExitCode -ne 0 -and $processResult.ExitCode -ne 1) {
+                    $partStatus = 'Failed'
+                    $partMessage = "$exitMessage $($stats.ErrorText)".Trim()
+                }
+                elseif ($processResult.ExitCode -eq 1) {
+                    $partStatus = 'Completed With Warnings'
+                    $partMessage = "{0} {1} row(s) written, {2} parse error(s)." -f $exitMessage, $stats.ElementsOutput, $stats.ParseErrorCount
+                }
+                elseif ($null -eq $stats.ElementsOutput) {
+                    $partStatus = 'Completed With Warnings'
+                    $partMessage = 'Log Parser completed, but its row count could not be read, so the output was not checked.'
+                }
+                elseif ($stats.ElementsOutput -ne $part.ExpectedRows) {
+                    $partStatus = 'Completed With Warnings'
+                    $partMessage = 'Log Parser wrote {0} row(s), but Ibis counted {1} good row(s) in the logs. Check the CSV.' -f $stats.ElementsOutput, $part.ExpectedRows
+                }
+
+                if ($partStatus -eq 'Failed' -or $partStatus -eq 'Cancelled') {
+                    $savedOutput = @(Save-IbisToolOutputForFailure -WorkingDirectory $workingsDirectory -BaseFileName ([System.IO.Path]::GetFileNameWithoutExtension($part.OutputPath)) -ProcessResult $processResult)
+                    # A CSV from a run that stopped is incomplete. Keep it for
+                    # review, but not where it reads as a finished result.
+                    if (Test-Path -LiteralPath $part.OutputPath -PathType Leaf) {
+                        $incompletePath = Join-Path $workingsDirectory ([System.IO.Path]::GetFileNameWithoutExtension($part.OutputPath) + '.incomplete.csv.txt')
+                        try {
+                            Move-Item -LiteralPath $part.OutputPath -Destination $incompletePath -Force
+                            $moved = [pscustomobject]@{ OriginalPath = $part.OutputPath; NewPath = $incompletePath }
+                            $partMessage = "$partMessage Partial CSV moved to $incompletePath."
+                        }
+                        catch {
+                            $partMessage = "$partMessage The partial CSV could not be moved: $($_.Exception.Message)"
+                        }
+                    }
+                }
+
+                $partResults += [pscustomobject]@{
+                    Part = $part.Part
+                    Fields = $part.Fields
+                    OutputPath = if ($moved) { $null } else { $part.OutputPath }
+                    SourceFiles = $part.SourceFiles
+                    StagedFiles = $part.StagedFiles
+                    ExpectedRows = $part.ExpectedRows
+                    RowsOutput = $stats.ElementsOutput
+                    ParseErrorCount = $stats.ParseErrorCount
+                    CommandLine = $processResult.CommandLine
+                    ExitCode = $processResult.ExitCode
+                    SavedToolOutput = $savedOutput
+                    MovedOutput = $moved
+                    Status = $partStatus
+                    Message = $partMessage
+                }
+            }
+
+            $serviceStatus = 'Completed'
+            $partStatuses = @($partResults | ForEach-Object { $_.Status })
+            if ($plan.Parts.Count -eq 0) {
+                $serviceStatus = 'Skipped'
+            }
+            elseif (@($partStatuses | Where-Object { $_ -eq 'Failed' -or $_ -eq 'Cancelled' }).Count -eq $partStatuses.Count) {
+                $serviceStatus = if ($partStatuses -contains 'Failed') { 'Failed' } else { 'Cancelled' }
+            }
+            elseif (@($partStatuses | Where-Object { $_ -ne 'Completed' }).Count -gt 0 -or $plan.BadRowCount -gt 0 -or $plan.ExcludedFiles.Count -gt 0) {
+                $serviceStatus = 'Completed With Warnings'
+            }
+
+            $rowsWritten = 0
+            foreach ($partResult in $partResults) { if ($partResult.RowsOutput) { $rowsWritten += $partResult.RowsOutput } }
+            $notes = @('{0} of {1} log file(s) parsed, {2} row(s) written to {3} CSV(s)' -f $plan.UsableFileCount, $plan.LogFileCount, $rowsWritten, @($partResults | Where-Object { $_.OutputPath }).Count)
+            if ($plan.Parts.Count -gt 1) { $notes += "the #Fields set changed, so there is one CSV per set ($($plan.Parts.Count))" }
+            if ($plan.BadRowCount -gt 0) { $notes += "$($plan.BadRowCount) bad row(s) left out and listed in $rejectedRowsPath" }
+            if ($plan.BadRowsNotListed -gt 0) { $notes += "$($plan.BadRowsNotListed) of them not listed (limit 1000 per file)" }
+            if ($plan.ExcludedFiles.Count -gt 0) { $notes += "$($plan.ExcludedFiles.Count) file(s) skipped (see ExcludedFiles in the summary JSON)" }
+            foreach ($partResult in @($partResults | Where-Object { $_.Status -ne 'Completed' })) { $notes += "part $($partResult.Part): $($partResult.Message)" }
+            $serviceMessage = ($notes -join '; ') + '.'
+
+            $serviceResults += [pscustomobject]@{
+                Service = $plan.Service
+                OutputName = $plan.OutputName
+                SiteName = $plan.SiteName
+                Origin = $plan.Origin
+                SourcePath = $plan.SourcePath
+                LogFileCount = $plan.LogFileCount
+                UsableFileCount = $plan.UsableFileCount
+                Utf8Input = $plan.Utf8Input
+                ExcludedFiles = $plan.ExcludedFiles
+                BadRowCount = $plan.BadRowCount
+                RejectedRowsPath = $rejectedRowsPath
+                Parts = @($partResults)
+                Status = $serviceStatus
+                Message = $serviceMessage
+            }
+            Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'iis-logparser' -ToolName $moduleName -Stage 'IIS service' -Message "${label}: $serviceStatus - $serviceMessage" -Index $ProgressIndex -Total $ProgressTotal -Status $serviceStatus
+        }
+    }
+
+    $payload = [pscustomobject]@{
+        ModuleId = 'iis-logparser'
+        Created = (Get-Date).ToString('s')
+        SourceRoot = $SourceRoot
+        ToolsRoot = $ToolsRoot
+        ToolPath = $toolPath
+        HostOutputRoot = $hostOutputRoot
+        OutputDirectory = $outputDirectory
+        WorkingsDirectory = $workingsDirectory
+        TimeNote = 'IIS W3C log date and time are UTC unless the site was set to local-time rollover.'
+        Services = @($serviceResults)
+        Warnings = @($warnings | Select-Object -Unique)
+    }
+    $payload | ConvertTo-Json -Depth 10 | Out-File -LiteralPath $summaryPath -Encoding UTF8
+
+    $statuses = @($serviceResults | ForEach-Object { $_.Status })
+    $failedServices = @($serviceResults | Where-Object { $_.Status -eq 'Failed' } | ForEach-Object { $_.Service })
+    $doneServices = @($serviceResults | Where-Object { $_.Status -like 'Completed*' })
+    $status = 'Completed'
+    if ($toolMessage) {
+        $status = 'Failed'
+        $message = $toolMessage
+    }
+    elseif ($doneServices.Count -eq 0) {
+        $status = if ($statuses -contains 'Failed') { 'Failed' } elseif ($statuses -contains 'Cancelled') { 'Cancelled' } else { 'Skipped' }
+        $message = 'No IIS log service produced a CSV. See the summary JSON for each service.'
+    }
+    else {
+        $message = 'IIS logs parsed for {0} of {1} service(s): {2}.' -f $doneServices.Count, $serviceResults.Count, ((@($doneServices | ForEach-Object { $_.Service })) -join ', ')
+        if ($failedServices.Count -gt 0) { $message = "$message Failed: $($failedServices -join ', ')." }
+        if (@($statuses | Where-Object { $_ -ne 'Completed' }).Count -gt 0 -or $warnings.Count -gt 0) {
+            $status = 'Completed With Warnings'
+            $message = "$message See the summary JSON for warnings."
+        }
+    }
+
+    [pscustomobject]@{
+        ModuleId = 'iis-logparser'
+        Status = $status
+        SourceDirectory = $SourceRoot
+        HostOutputRoot = $hostOutputRoot
+        OutputDirectory = $outputDirectory
+        JsonPath = $summaryPath
+        Message = $message
+    }
+}
+
 function Get-IbisRegexValue {
     [CmdletBinding()]
     param(
@@ -9472,6 +10435,16 @@ Export-ModuleMember -Function Read-IbisXmlDocument
 Export-ModuleMember -Function Get-IbisIisApplicationHostSummary
 Export-ModuleMember -Function Get-IbisIisConfigArtifact
 Export-ModuleMember -Function Invoke-IbisIisConfig
+Export-ModuleMember -Function Initialize-IbisIisW3CLogType
+Export-ModuleMember -Function Get-IbisIisW3CLogScan
+Export-ModuleMember -Function Write-IbisIisW3CFilteredCopy
+Export-ModuleMember -Function ConvertTo-IbisWow64VisiblePath
+Export-ModuleMember -Function Get-IbisIisLogLocation
+Export-ModuleMember -Function Get-IbisLogParserArgumentList
+Export-ModuleMember -Function Get-IbisLogParserExitCodeMessage
+Export-ModuleMember -Function ConvertFrom-IbisLogParserOutput
+Export-ModuleMember -Function New-IbisIisLogParserServicePlan
+Export-ModuleMember -Function Invoke-IbisIisLogParser
 Export-ModuleMember -Function Get-IbisRegexValue
 Export-ModuleMember -Function ConvertFrom-IbisSystemSummaryRegRipperOutput
 Export-ModuleMember -Function Format-IbisSystemSummaryText

@@ -4873,3 +4873,342 @@ Describe 'Ibis IIS config copy-out' {
         $module.status | Should Be 'implemented'
     }
 }
+
+Describe 'Ibis IIS W3C log checks' {
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $header = "#Software: Microsoft Internet Information Services 10.0`r`n#Version: 1.0`r`n#Date: 2026-11-30 00:00:00`r`n"
+    $fieldsA = "#Fields: date time c-ip cs-uri-stem sc-status`r`n"
+    $fieldsB = "#Fields: date time c-ip cs-uri-stem sc-status time-taken`r`n"
+
+    function New-IbisTestTempRoot {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        New-Item -ItemType Directory -Path $root -Force | Out-Null
+        $root
+    }
+
+    function Write-IbisTestLog {
+        param([string]$Path, [string]$Text)
+        $parent = Split-Path -Path $Path -Parent
+        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        [System.IO.File]::WriteAllText($Path, $Text, $utf8)
+    }
+
+    It 'finds rows Log Parser would join, split or lose, with their line numbers' {
+        # Log Parser 2.2 -i:W3C joins a short row to the next row, pushes extra
+        # fields into the last column, and stops with no CSV on a cut-off last
+        # row. Ibis must find these rows before Log Parser sees them.
+        $root = New-IbisTestTempRoot
+        $path = Join-Path $root 'u_ex261130.log'
+        Write-IbisTestLog -Path $path -Text ($header + $fieldsA + "2026-11-30 00:00:01 10.0.0.9 /a 200`r`nbroken line here`r`n2026-11-30 00:00:03 10.0.0.9 /c 200 extra`r`n2026-11-30 00:00:04 10.0.0.9 /d 200`r`n2026-11-30 00:00:05 10.0")
+
+        try {
+            $scan = Get-IbisIisW3CLogScan -LiteralPath $path
+            $scan.IsW3C | Should Be $true
+            $scan.DataRowCount | Should Be 2
+            $scan.BadRowCount | Should Be 3
+            @($scan.BadRows | ForEach-Object { $_.LineNumber }) -join ',' | Should Be '6,7,9'
+            $scan.BadRows[0].Reason | Should Be '3 fields, expected 5'
+            $scan.BadRows[1].Reason | Should Be '6 fields, expected 5'
+            $scan.BadRows[2].Reason | Should Match 'cut off'
+            $scan.NeedsRepair | Should Be $true
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'flags NUL bytes and rows before any #Fields line' {
+        $root = New-IbisTestTempRoot
+        $path = Join-Path $root 'u_ex261130.log'
+        $bytes = $utf8.GetBytes("#Software: x`r`n2026-11-30 00:00:00 early row`r`n" + $fieldsA + "2026-11-30 00:00:01 10.0.0.9 /a 200`r`n") + [byte[]](0, 0, 0, 13, 10)
+        [System.IO.File]::WriteAllBytes($path, $bytes)
+
+        try {
+            $scan = Get-IbisIisW3CLogScan -LiteralPath $path
+            $scan.DataRowCount | Should Be 1
+            $scan.BadRows[0].Reason | Should Be 'row before any #Fields directive'
+            $scan.BadRows[1].Reason | Should Match 'NUL bytes'
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'accepts a clean log with a byte order mark, blank lines, a repeated header and no final newline' {
+        $root = New-IbisTestTempRoot
+        $path = Join-Path $root 'u_ex261130.log'
+        $text = $header + $fieldsA + "2026-11-30 00:00:01 10.0.0.9 /a 200`r`n`r`n" + $header + $fieldsA + "2026-11-30 05:00:01 10.0.0.9 /b 200"
+        [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($true)))
+
+        try {
+            $scan = Get-IbisIisW3CLogScan -LiteralPath $path
+            $scan.IsW3C | Should Be $true
+            $scan.DataRowCount | Should Be 2
+            $scan.BadRowCount | Should Be 0
+            $scan.Signatures.Length | Should Be 1
+            $scan.NeedsRepair | Should Be $false
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'does not treat a non-W3C log as W3C' {
+        $root = New-IbisTestTempRoot
+        $path = Join-Path $root 'nc261130.log'
+        Write-IbisTestLog -Path $path -Text "10.0.0.1 - - [30/Nov/2026:00:00:01 +0000] `"GET / HTTP/1.1`" 200 10`r`n"
+
+        try {
+            (Get-IbisIisW3CLogScan -LiteralPath $path).IsW3C | Should Be $false
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'writes a fixed copy that keeps every line number and only one #Fields set' {
+        $root = New-IbisTestTempRoot
+        $source = Join-Path $root 'u_ex261130.log'
+        Write-IbisTestLog -Path $source -Text ($header + $fieldsA + "2026-11-30 00:00:01 10.0.0.9 /a 200`r`nbroken`r`n" + $fieldsB + "2026-11-30 06:00:01 10.0.0.9 /x 200 5`r`n2026-11-30 06:00:02 10.0")
+        $sourceBefore = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+
+        try {
+            $scan = Get-IbisIisW3CLogScan -LiteralPath $source
+            $scan.Signatures.Length | Should Be 2
+
+            $first = Join-Path $root 'stage\part1\u_ex261130.log'
+            Write-IbisIisW3CFilteredCopy -SourcePath $source -DestinationPath $first -Signature $scan.Signatures[0] | Should Be 1
+            $firstLines = @(Get-Content -LiteralPath $first)
+            $firstLines.Count | Should Be $scan.LineCount
+            $firstLines[4] | Should Be '2026-11-30 00:00:01 10.0.0.9 /a 200'
+            $firstLines[5] | Should Be '#Remark: line removed by Ibis'
+            $firstLines[6] | Should Be '#Remark: line removed by Ibis'
+            $firstLines[7] | Should Be '#Remark: line removed by Ibis'
+
+            $second = Join-Path $root 'stage\part2\u_ex261130.log'
+            Write-IbisIisW3CFilteredCopy -SourcePath $source -DestinationPath $second -Signature $scan.Signatures[1] | Should Be 1
+            $secondLines = @(Get-Content -LiteralPath $second)
+            $secondLines[3] | Should Be '#Remark: line removed by Ibis'
+            $secondLines[6] | Should Be $fieldsB.TrimEnd()
+            $secondLines[7] | Should Be '2026-11-30 06:00:01 10.0.0.9 /x 200 5'
+            $secondLines[8] | Should Be '#Remark: line removed by Ibis'
+
+            (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash | Should Be $sourceBefore
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'sends a live System32 path through Sysnative for the 32-bit Log Parser' {
+        $system32Path = [System.IO.Path]::Combine($env:SystemRoot, 'System32\LogFiles\HTTPERR\httperr1.log')
+        $expected = $system32Path
+        if ([Environment]::Is64BitOperatingSystem) {
+            $expected = [System.IO.Path]::Combine($env:SystemRoot, 'Sysnative\LogFiles\HTTPERR\httperr1.log')
+        }
+
+        ConvertTo-IbisWow64VisiblePath -Path $system32Path | Should Be $expected
+        ConvertTo-IbisWow64VisiblePath -Path 'E:\Evidence\C\Windows\System32\LogFiles\HTTPERR\httperr1.log' | Should Be 'E:\Evidence\C\Windows\System32\LogFiles\HTTPERR\httperr1.log'
+    }
+
+    It 'builds the Log Parser command with W3C input and UTF-8 output' {
+        $arguments = @(Get-IbisLogParserArgumentList -OutputPath 'C:\Out dir\WEB01-IIS-W3SVC1.csv' -InputPaths @('E:\Evidence C%3A\W3SVC1\u_ex261129.log', 'E:\Evidence C%3A\W3SVC1\u_ex261130.log') -Utf8Input)
+
+        $arguments[0] | Should Be "SELECT * INTO 'C:\Out dir\WEB01-IIS-W3SVC1.csv' FROM 'E:\Evidence C%3A\W3SVC1\u_ex261129.log', 'E:\Evidence C%3A\W3SVC1\u_ex261130.log'"
+        ($arguments -contains '-i:W3C') | Should Be $true
+        ($arguments -contains '-i:IISW3C') | Should Be $false
+        ($arguments -contains '-o:CSV') | Should Be $true
+        ($arguments -contains '-oCodepage:65001') | Should Be $true
+        ($arguments -contains '-e:-1') | Should Be $true
+        ($arguments -contains '-iCodepage:65001') | Should Be $true
+        (@(Get-IbisLogParserArgumentList -OutputPath 'C:\o.csv' -InputPaths @('C:\ex261130.log')) -contains '-iCodepage:65001') | Should Be $false
+    }
+
+    It 'reports a Log Parser error code as an error, not a crash' {
+        Get-IbisLogParserExitCodeMessage -ExitCode -2147221020 | Should Match '0x800401E4'
+        Get-IbisLogParserExitCodeMessage -ExitCode -2147221020 | Should Match 'not a crash'
+        Get-IbisLogParserExitCodeMessage -ExitCode 1 | Should Match 'parse errors'
+        Get-IbisLogParserExitCodeMessage -ExitCode 2 | Should Be 'Log Parser exited with code 2.'
+        Get-IbisLogParserExitCodeMessage -ExitCode $null | Should Be 'Log Parser gave no exit code.'
+    }
+
+    It 'reads row counts and errors from Log Parser output' {
+        $stats = ConvertFrom-IbisLogParserOutput -Text "Task completed with parse errors.`r`nParse errors:`r`n3 parse errors occurred during processing`r`n`r`nStatistics:`r`n-----------`r`nElements processed: 12`r`nElements output:    9`r`nExecution time:     0.01 seconds"
+        $stats.ElementsProcessed | Should Be 12
+        $stats.ElementsOutput | Should Be 9
+        $stats.ParseErrorCount | Should Be 3
+
+        $failed = ConvertFrom-IbisLogParserOutput -Text "Error: Log row too long`r`nLogFile `"E:\x\u_ex261130.log`", Row number 6"
+        $failed.ElementsOutput | Should BeNullOrEmpty
+        $failed.ErrorText | Should Match 'Log row too long'
+    }
+}
+
+Describe 'Ibis IIS log discovery and Log Parser planning' {
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $header = "#Software: Microsoft Internet Information Services 10.0`r`n#Version: 1.0`r`n#Date: 2026-11-30 00:00:00`r`n#Fields: date time c-ip cs-uri-stem sc-status`r`n"
+    $fixturePath = Join-Path $projectRoot 'tests\fixtures\iis\applicationHost.config'
+
+    function New-IbisTestTempRoot {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        New-Item -ItemType Directory -Path $root -Force | Out-Null
+        $root
+    }
+
+    function Write-IbisTestLog {
+        param([string]$Path, [string]$Text)
+        $parent = Split-Path -Path $Path -Parent
+        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        [System.IO.File]::WriteAllText($Path, $Text, $utf8)
+    }
+
+    It 'finds default, legacy, configured, hidden and HTTPERR log folders' {
+        $root = New-IbisTestTempRoot
+        $source = Join-Path $root 'C'
+        foreach ($relative in @('inetpub\logs\LogFiles\W3SVC1', 'inetpub\logs\LogFiles\FTPSVC3', 'inetpub\logs\LogFiles\NotAService', 'Windows\System32\LogFiles\W3SVC1', 'Windows\System32\LogFiles\Sum', 'Windows\System32\LogFiles\HTTPERR', 'CustomLogs\W3SVC4', 'CustomLogs\W3SVC9')) {
+            New-Item -ItemType Directory -Path ([System.IO.Path]::Combine($source, $relative)) -Force | Out-Null
+        }
+        (Get-Item -LiteralPath ([System.IO.Path]::Combine($source, 'inetpub\logs\LogFiles\FTPSVC3')) -Force).Attributes = 'Hidden, Directory'
+        $configPath = Join-Path $root 'applicationHost.config'
+        Set-Content -LiteralPath $configPath -Value '<configuration><system.applicationHost><sites><site name="Shop" id="4"><bindings><binding protocol="https" bindingInformation="*:443:" /></bindings><logFile directory="C:\CustomLogs" /></site><site name="Old" id="5"><bindings><binding protocol="http" bindingInformation="*:8080:" /></bindings><logFile directory="D:\Logs" /></site></sites></system.applicationHost></configuration>'
+
+        try {
+            $summary = Get-IbisIisApplicationHostSummary -ApplicationHostConfigPath $configPath -SourceRoot $source
+            $discovery = Get-IbisIisLogLocation -SourceRoot $source -ApplicationHostSummary $summary
+            $locations = @($discovery.Locations)
+
+            @($locations | ForEach-Object { $_.OutputName }) -join ',' | Should Be 'W3SVC4,FTPSVC3,W3SVC1,W3SVC1-2,W3SVC9,HTTPERR'
+            ($locations | Where-Object { $_.OutputName -eq 'W3SVC4' }).SiteName | Should Be 'Shop'
+            ($locations | Where-Object { $_.OutputName -eq 'W3SVC1-2' }).Path | Should Be ([System.IO.Path]::Combine($source, 'Windows\System32\LogFiles\W3SVC1'))
+            @($discovery.OffEvidence | ForEach-Object { $_.Service }) -join ',' | Should Be 'W3SVC5'
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'reads clean logs in place and fixes copies of damaged ones' {
+        $root = New-IbisTestTempRoot
+        $serviceFolder = [System.IO.Path]::Combine($root, 'C\inetpub\logs\LogFiles\W3SVC1')
+        Write-IbisTestLog -Path (Join-Path $serviceFolder 'u_ex261128.log') -Text ($header + "2026-11-28 00:00:01 10.0.0.9 /a 200`r`n2026-11-28 00:00:02 10.0.0.9 /b 200`r`n")
+        Write-IbisTestLog -Path (Join-Path $serviceFolder 'u_ex261129.log') -Text ($header + "2026-11-29 00:00:01 10.0.0.9 /a 200`r`nbroken`r`n")
+        Write-IbisTestLog -Path (Join-Path $serviceFolder 'u_ex261201.log') -Text ''
+        Write-IbisTestLog -Path (Join-Path $serviceFolder 'nc261202.log') -Text "10.0.0.1 - - [02/Dec/2026:00:00:01 +0000] `"GET / HTTP/1.1`" 200 10`r`n"
+        $location = [pscustomobject]@{ Service = 'W3SVC1'; OutputName = 'W3SVC1'; Path = $serviceFolder; Origin = 'test'; SiteName = 'Default Web Site' }
+        $outputDirectory = Join-Path $root 'out'
+        $workingDirectory = Join-Path $outputDirectory '_Working'
+
+        try {
+            $plan = New-IbisIisLogParserServicePlan -Location $location -OutputDirectory $outputDirectory -WorkingDirectory $workingDirectory -Hostname 'WEB01'
+
+            $plan.LogFileCount | Should Be 4
+            $plan.UsableFileCount | Should Be 2
+            @($plan.ExcludedFiles).Count | Should Be 2
+            (@($plan.ExcludedFiles | ForEach-Object { $_.Reason }) -join ' ') | Should Match 'Zero-byte'
+            (@($plan.ExcludedFiles | ForEach-Object { $_.Reason }) -join ' ') | Should Match 'Not W3C'
+            $plan.BadRowCount | Should Be 1
+            $plan.Utf8Input | Should Be $true
+            @($plan.Parts).Count | Should Be 1
+
+            $part = $plan.Parts[0]
+            $part.OutputPath | Should Be (Join-Path $outputDirectory 'WEB01-IIS-W3SVC1.csv')
+            $part.ExpectedRows | Should Be 3
+            $part.InputPaths[0] | Should Be (Join-Path $serviceFolder 'u_ex261128.log')
+            $part.InputPaths[1] | Should Be ([System.IO.Path]::Combine($workingDirectory, 'stage\W3SVC1\part1\u_ex261129.log'))
+            $part.StagedFiles[0].Reason | Should Be 'bad rows left out'
+            Test-Path -LiteralPath $part.InputPaths[1] | Should Be $true
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'writes one CSV per #Fields set and uses no host prefix when the hostname is blank' {
+        $root = New-IbisTestTempRoot
+        $serviceFolder = Join-Path $root 'W3SVC2'
+        Write-IbisTestLog -Path (Join-Path $serviceFolder 'ex261130.log') -Text ($header + "2026-11-30 00:00:01 10.0.0.9 /a 200`r`n#Fields: date time c-ip cs-uri-stem sc-status time-taken`r`n2026-11-30 06:00:01 10.0.0.9 /x 200 5`r`n")
+        $location = [pscustomobject]@{ Service = 'W3SVC2'; OutputName = 'W3SVC2'; Path = $serviceFolder; Origin = 'test'; SiteName = '' }
+
+        try {
+            $plan = New-IbisIisLogParserServicePlan -Location $location -OutputDirectory (Join-Path $root 'out') -WorkingDirectory (Join-Path $root 'out\_Working') -Hostname ''
+
+            @($plan.Parts).Count | Should Be 2
+            Split-Path -Path $plan.Parts[0].OutputPath -Leaf | Should Be 'IIS-W3SVC2.csv'
+            Split-Path -Path $plan.Parts[1].OutputPath -Leaf | Should Be 'IIS-W3SVC2-part2.csv'
+            $plan.Parts[1].Fields | Should Be 'date time c-ip cs-uri-stem sc-status time-taken'
+            $plan.Parts[1].ExpectedRows | Should Be 1
+            $plan.Utf8Input | Should Be $false
+            ($plan.Parts[0].ArgumentList -contains '-iCodepage:65001') | Should Be $false
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'stages files when the paths will not fit on one command line or contain a quote' {
+        $root = New-IbisTestTempRoot
+        $serviceFolder = Join-Path $root "O'Brien\W3SVC1"
+        foreach ($day in 1..3) {
+            Write-IbisTestLog -Path (Join-Path $serviceFolder ('u_ex2611{0:D2}.log' -f $day)) -Text ($header + "2026-11-01 00:00:01 10.0.0.9 /a 200`r`n")
+        }
+        $location = [pscustomobject]@{ Service = 'W3SVC1'; OutputName = 'W3SVC1'; Path = $serviceFolder; Origin = 'test'; SiteName = '' }
+        $workingDirectory = Join-Path $root 'out\_Working'
+
+        try {
+            $quoted = New-IbisIisLogParserServicePlan -Location $location -OutputDirectory (Join-Path $root 'out') -WorkingDirectory $workingDirectory
+            @($quoted.Parts[0].StagedFiles).Count | Should Be 3
+            $quoted.Parts[0].StagedFiles[0].Reason | Should Match 'single quote'
+
+            $wildcard = New-IbisIisLogParserServicePlan -Location $location -OutputDirectory (Join-Path $root 'out') -WorkingDirectory $workingDirectory -MaxCommandLength 10
+            @($wildcard.Parts[0].InputPaths).Count | Should Be 1
+            $wildcard.Parts[0].InputPaths[0] | Should Be ([System.IO.Path]::Combine($workingDirectory, 'stage\W3SVC1\part1\*.log'))
+            $wildcard.Parts[0].ExpectedRows | Should Be 3
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'skips without creating output when there are no IIS logs' {
+        $root = New-IbisTestTempRoot
+        $source = Join-Path $root 'C'
+        New-Item -ItemType Directory -Path ([System.IO.Path]::Combine($source, 'inetpub\logs\LogFiles\W3SVC1')) -Force | Out-Null
+
+        try {
+            $result = Invoke-IbisIisLogParser -ToolsRoot (Join-Path $root 'Tools') -ToolDefinitions @() -SourceRoot $source -OutputRoot (Join-Path $root 'out') -Hostname 'WEB01'
+            $result.Status | Should Be 'Skipped'
+            Test-Path -LiteralPath (Join-Path $root 'out') | Should Be $false
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'fails and writes a summary when the logs exist but Log Parser is missing' {
+        $root = New-IbisTestTempRoot
+        $source = Join-Path $root 'C'
+        Write-IbisTestLog -Path ([System.IO.Path]::Combine($source, 'inetpub\logs\LogFiles\W3SVC1\u_ex261130.log')) -Text ($header + "2026-11-30 00:00:01 10.0.0.9 /a 200`r`n")
+        $tool = [pscustomobject]@{ id = 'logparser'; name = 'Log Parser'; executablePath = 'LogParser\LogParser.exe'; installDirectory = 'LogParser' }
+
+        try {
+            $result = Invoke-IbisIisLogParser -ToolsRoot (Join-Path $root 'Tools') -ToolDefinitions @($tool) -SourceRoot $source -OutputRoot (Join-Path $root 'out') -Hostname 'WEB01'
+            $result.ModuleId | Should Be 'iis-logparser'
+            $result.Status | Should Be 'Failed'
+            $result.Message | Should Match 'missing'
+            $result.OutputDirectory | Should Be ([System.IO.Path]::Combine($root, 'out\WEB01\IIS\LogParser'))
+            $summary = Get-Content -LiteralPath $result.JsonPath -Raw | ConvertFrom-Json
+            $summary.Services[0].Service | Should Be 'W3SVC1'
+            $summary.Services[0].Status | Should Be 'Failed'
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        }
+    }
+
+    It 'lists the Log Parser module under the IIS logs group after the config module' {
+        $config = Get-IbisConfig -ProjectRoot $projectRoot
+        $ids = @($config.modules | Where-Object { (Get-IbisModuleGroupName -Module $_) -eq 'IIS logs' } | ForEach-Object { $_.id })
+
+        $ids -join ',' | Should Be 'iis-config,iis-logparser'
+    }
+}
