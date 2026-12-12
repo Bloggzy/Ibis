@@ -129,6 +129,14 @@
       "status": "implemented"
     },
     {
+      "id": "iis-config",
+      "name": "IIS config copy-out",
+      "group": "IIS logs",
+      "hint": "Copies IIS config, config history, web.config and Failed Request Tracing files, and writes a site table (W3SVC/FTPSVC number to site name, bindings, web root and log folder).",
+      "enabledByDefault": true,
+      "status": "implemented"
+    },
+    {
       "id": "browser-history",
       "name": "BrowsingHistoryView",
       "group": "Browser history",

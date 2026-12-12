@@ -4686,3 +4686,190 @@ Describe 'Ibis MSI tool packages' {
         }
     }
 }
+
+Describe 'Ibis IIS config copy-out' {
+    $fixturePath = Join-Path $projectRoot 'tests\fixtures\iis\applicationHost.config'
+
+    function New-IbisIisTestEvidence {
+        param([string]$Root)
+
+        $configDirectory = [System.IO.Path]::Combine($Root, 'Windows\System32\inetsrv\config')
+        foreach ($directory in @($configDirectory, [System.IO.Path]::Combine($Root, 'inetpub\wwwroot\uploads'), [System.IO.Path]::Combine($Root, 'inetpub\history\CFGHISTORY_0000000001'), [System.IO.Path]::Combine($Root, 'Sites\intranet'), [System.IO.Path]::Combine($Root, 'Sites\FREB\W3SVC2'))) {
+            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $fixturePath -Destination $configDirectory
+        Set-Content -LiteralPath ([System.IO.Path]::Combine($Root, 'inetpub\history\CFGHISTORY_0000000001\applicationHost.config')) -Value 'history'
+        Set-Content -LiteralPath ([System.IO.Path]::Combine($Root, 'inetpub\wwwroot\web.config')) -Value 'root'
+        Set-Content -LiteralPath ([System.IO.Path]::Combine($Root, 'inetpub\wwwroot\uploads\web.config')) -Value 'uploads'
+        Set-Content -LiteralPath ([System.IO.Path]::Combine($Root, 'Sites\intranet\web.config')) -Value 'intranet'
+        Set-Content -LiteralPath ([System.IO.Path]::Combine($Root, 'Sites\FREB\W3SVC2\fr000001.xml')) -Value '<failedRequest />'
+    }
+
+    It 'maps configured IIS paths onto the evidence source root' {
+        $root = 'E:\Evidence\C'
+
+        $resolved = Resolve-IbisIisEvidencePath -SourceRoot $root -Path '%SystemDrive%\inetpub\logs\LogFiles\W3SVC1'
+        $resolved.InEvidence | Should Be $true
+        $resolved.EvidencePath | Should Be 'E:\Evidence\C\inetpub\logs\LogFiles\W3SVC1'
+
+        (Resolve-IbisIisEvidencePath -SourceRoot $root -Path 'c:\Sites\intranet').EvidencePath | Should Be 'E:\Evidence\C\Sites\intranet'
+        (Resolve-IbisIisEvidencePath -SourceRoot $root -Path '%windir%\System32\LogFiles').EvidencePath | Should Be 'E:\Evidence\C\Windows\System32\LogFiles'
+    }
+
+    It 'says why a configured path is not in the evidence' {
+        $root = 'E:\Evidence\C'
+
+        $otherDrive = Resolve-IbisIisEvidencePath -SourceRoot $root -Path 'D:\IISLogs'
+        $otherDrive.InEvidence | Should Be $false
+        $otherDrive.Reason | Should Match 'drive D:'
+
+        (Resolve-IbisIisEvidencePath -SourceRoot $root -Path '\\fileserver\logs').Reason | Should Match 'network share'
+        (Resolve-IbisIisEvidencePath -SourceRoot $root -Path '%CustomRoot%\logs').Reason | Should Match 'environment variable'
+        (Resolve-IbisIisEvidencePath -SourceRoot $root -Path '').InEvidence | Should Be $false
+    }
+
+    It 'builds a site table from applicationHost.config' {
+        $summary = Get-IbisIisApplicationHostSummary -ApplicationHostConfigPath $fixturePath -SourceRoot 'E:\Evidence\C'
+        $sites = @($summary.Sites)
+
+        @($sites | ForEach-Object { $_.Service }) -join ',' | Should Be 'W3SVC1,W3SVC2,FTPSVC3'
+
+        $default = $sites | Where-Object { $_.Service -eq 'W3SVC1' }
+        $default.SiteName | Should Be 'Default Web Site'
+        $default.LogFolderEvidence | Should Be 'E:\Evidence\C\inetpub\logs\LogFiles\W3SVC1'
+        $default.PhysicalPathEvidence | Should Be 'E:\Evidence\C\inetpub\wwwroot'
+        $default.OtherPhysicalPaths | Should Be 'D:\Apps\api'
+
+        $intranet = $sites | Where-Object { $_.Service -eq 'W3SVC2' }
+        $intranet.LogFolder | Should Be 'D:\IISLogs\W3SVC2'
+        $intranet.LogFolderInEvidence | Should Be $false
+
+        $ftp = $sites | Where-Object { $_.Service -eq 'FTPSVC3' }
+        $ftp.Protocols | Should Be 'ftp'
+        $ftp.LogFolderEvidence | Should Be 'E:\Evidence\C\inetpub\logs\LogFiles\FTPSVC3'
+
+        @($summary.FailedRequestTraceDirectories | ForEach-Object { $_.EvidencePath }) -contains 'E:\Evidence\C\Sites\FREB' | Should Be $true
+        $summary.HasStoredCredentials | Should Be $true
+    }
+
+    It 'points every site at the one W3SVC folder under central W3C logging' {
+        $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+        $configPath = Join-Path $tempRoot 'applicationHost.config'
+        Set-Content -LiteralPath $configPath -Value '<configuration><system.applicationHost><log centralLogFileMode="CentralW3C"><centralW3CLogFile directory="%SystemDrive%\CentralLogs" /></log><sites><site name="A" id="4"><bindings><binding protocol="http" bindingInformation="*:80:" /></bindings></site></sites></system.applicationHost></configuration>'
+
+        try {
+            $site = @((Get-IbisIisApplicationHostSummary -ApplicationHostConfigPath $configPath -SourceRoot 'E:\Evidence\C').Sites)[0]
+            $site.Service | Should Be 'W3SVC4'
+            $site.LogMode | Should Be 'CentralW3C'
+            $site.LogFolderEvidence | Should Be 'E:\Evidence\C\CentralLogs\W3SVC'
+        }
+        finally {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force
+        }
+    }
+
+    It 'skips without creating output when there is no IIS evidence' {
+        $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        $sourceRoot = Join-Path $tempRoot 'source'
+        $outputRoot = Join-Path $tempRoot 'output'
+        New-Item -ItemType Directory -Path $sourceRoot -Force | Out-Null
+
+        try {
+            $result = Invoke-IbisIisConfig -SourceRoot $sourceRoot -OutputRoot $outputRoot -Hostname 'WEB01'
+            $result.Status | Should Be 'Skipped'
+            Test-Path -LiteralPath $outputRoot | Should Be $false
+        }
+        finally {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force
+        }
+    }
+
+    It 'copies IIS config, history, web.config and trace files and leaves the source unchanged' {
+        $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        $sourceRoot = Join-Path $tempRoot 'source'
+        $outputRoot = Join-Path $tempRoot 'output'
+        New-IbisIisTestEvidence -Root $sourceRoot
+        $hiddenConfig = [System.IO.Path]::Combine($sourceRoot, 'inetpub\wwwroot\uploads\web.config')
+        (Get-Item -LiteralPath $hiddenConfig -Force).Attributes = 'Hidden, ReadOnly'
+        # Files only: Windows updates folder times lazily, so a folder time read
+        # just after the files were written can change without any new write.
+        # Files only: Windows updates folder times lazily, so a folder time read
+        # just after the files were written can change without any new write.
+        $sourceBefore = @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -Force -File | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.FullName, $_.Length, $_.LastWriteTimeUtc.Ticks, $_.Attributes })
+
+        try {
+            $result = Invoke-IbisIisConfig -SourceRoot $sourceRoot -OutputRoot $outputRoot -Hostname 'WEB01'
+            $configOutput = [System.IO.Path]::Combine($outputRoot, 'WEB01\IIS\Config')
+
+            $result.ModuleId | Should Be 'iis-config'
+            $result.Status | Should Be 'Completed With Warnings'
+            $result.OutputDirectory | Should Be $configOutput
+            foreach ($relative in @('Windows\System32\inetsrv\config\applicationHost.config', 'inetpub\history\CFGHISTORY_0000000001\applicationHost.config', 'inetpub\wwwroot\web.config', 'inetpub\wwwroot\uploads\web.config', 'Sites\intranet\web.config', 'Sites\FREB\W3SVC2\fr000001.xml')) {
+                Test-Path -LiteralPath ([System.IO.Path]::Combine($configOutput, $relative)) | Should Be $true
+            }
+            (Get-Item -LiteralPath ([System.IO.Path]::Combine($configOutput, 'inetpub\wwwroot\uploads\web.config')) -Force).IsReadOnly | Should Be $false
+
+            $sites = @(Import-Csv -LiteralPath (Join-Path $configOutput 'WEB01-IIS-Sites.csv'))
+            $sites.Count | Should Be 3
+            ($sites | Where-Object { $_.Service -eq 'W3SVC1' }).SiteName | Should Be 'Default Web Site'
+
+            $summary = Get-Content -LiteralPath $result.JsonPath -Raw | ConvertFrom-Json
+            $result.JsonPath | Should Be ([System.IO.Path]::Combine($configOutput, '_Working\WEB01-IIS-Config.json'))
+            (@($summary.Warnings) -join ' ') | Should Match 'D:\\IISLogs\\W3SVC2'
+            (@($summary.Warnings) -join ' ') | Should Match 'D:\\Apps\\api'
+            (@($summary.Warnings) -join ' ') | Should Match 'stored credentials'
+            @($summary.CopiedFiles | Where-Object { $_.Sha256 -match '^[0-9A-F]{64}$' }).Count | Should Be @($summary.CopiedFiles).Count
+
+            $sourceAfter = @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -Force -File | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.FullName, $_.Length, $_.LastWriteTimeUtc.Ticks, $_.Attributes })
+            ($sourceAfter -join "`n") | Should Be ($sourceBefore -join "`n")
+        }
+        finally {
+            Get-ChildItem -LiteralPath $tempRoot -Recurse -Force -File | ForEach-Object { $_.Attributes = 'Normal' }
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force
+        }
+    }
+
+    It 'writes no host folder or prefix when the hostname is blank' {
+        $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        $sourceRoot = Join-Path $tempRoot 'source'
+        $outputRoot = Join-Path $tempRoot 'output'
+        New-IbisIisTestEvidence -Root $sourceRoot
+
+        try {
+            $result = Invoke-IbisIisConfig -SourceRoot $sourceRoot -OutputRoot $outputRoot -Hostname ''
+            $result.OutputPath | Should Be ([System.IO.Path]::Combine($outputRoot, 'IIS\Config\IIS-Sites.csv'))
+            Test-Path -LiteralPath $result.OutputPath | Should Be $true
+        }
+        finally {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force
+        }
+    }
+
+    It 'still copies files when applicationHost.config is not valid XML' {
+        $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+        $sourceRoot = Join-Path $tempRoot 'source'
+        $outputRoot = Join-Path $tempRoot 'output'
+        New-IbisIisTestEvidence -Root $sourceRoot
+        Set-Content -LiteralPath ([System.IO.Path]::Combine($sourceRoot, 'Windows\System32\inetsrv\config\applicationHost.config')) -Value '<configuration><broken>'
+
+        try {
+            $result = Invoke-IbisIisConfig -SourceRoot $sourceRoot -OutputRoot $outputRoot -Hostname 'WEB01'
+            $result.Status | Should Be 'Completed With Warnings'
+            $result.Message | Should Match 'could not be read as XML'
+            $result.OutputPath | Should BeNullOrEmpty
+            Test-Path -LiteralPath ([System.IO.Path]::Combine($outputRoot, 'WEB01\IIS\Config\inetpub\wwwroot\web.config')) | Should Be $true
+        }
+        finally {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force
+        }
+    }
+
+    It 'lists the IIS config module under the IIS logs group' {
+        $config = Get-IbisConfig -ProjectRoot $projectRoot
+        $module = $config.modules | Where-Object { $_.id -eq 'iis-config' }
+
+        Get-IbisModuleGroupName -Module $module | Should Be 'IIS logs'
+        $module.status | Should Be 'implemented'
+    }
+}

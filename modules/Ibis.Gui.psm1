@@ -1503,6 +1503,7 @@ function Start-IbisProcessingRunspace {
                     'hayabusa' { $result = Invoke-IbisHayabusaEventLogs -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'takajo' { $result = Invoke-IbisTakajoEventLogs -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'chainsaw' { $result = Invoke-IbisChainsawEventLogs -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
+                    'iis-config' { $result = Invoke-IbisIisConfig -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'ual' { $result = Invoke-IbisUserAccessLogsSum -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'browser-history' { $result = Invoke-IbisBrowsingHistoryView -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'forensic-webhistory' { $result = Invoke-IbisForensicWebHistory -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }

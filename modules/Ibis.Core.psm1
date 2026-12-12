@@ -8358,6 +8358,535 @@ function Invoke-IbisBoobookUsbArtifacts {
     [pscustomobject]@{ ModuleId = 'boobook'; Status = $status; SourceRoot = $SourceRoot; HostOutputRoot = $hostOutputRoot; OutputDirectory = $outputDirectory; JsonPath = $summaryPath; Message = $message }
 }
 
+function Get-IbisIisToolOutputDirectory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputRoot,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Hostname,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ToolFolder
+    )
+
+    $safeHost = ConvertTo-IbisSafeFileName -Value $Hostname -DefaultValue ''
+    $hostOutputRoot = Get-IbisHostOutputRoot -OutputRoot $OutputRoot -Hostname $safeHost
+    Join-Path (Join-Path $hostOutputRoot 'IIS') $ToolFolder
+}
+
+function Get-IbisIisConfigPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourceRoot
+    )
+
+    [System.IO.Path]::Combine($SourceRoot, 'Windows\System32\inetsrv\config')
+}
+
+function Resolve-IbisIisEvidencePath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourceRoot,
+
+        [AllowEmptyString()]
+        [string]$Path,
+
+        # The evidence source root stands for this drive on the original host.
+        [string]$SystemDriveLetter = 'C'
+    )
+
+    $configured = [string]$Path
+    $drive = $SystemDriveLetter.TrimEnd(':', '\') + ':'
+    $result = [ordered]@{
+        ConfiguredPath = $configured
+        ExpandedPath = $null
+        EvidencePath = $null
+        InEvidence = $false
+        Reason = $null
+    }
+
+    if ([string]::IsNullOrWhiteSpace($configured)) {
+        $result.Reason = 'No path is configured.'
+        return [pscustomobject]$result
+    }
+
+    # IIS writes these variables into applicationHost.config. They are expanded
+    # against the original host, not the analyst machine.
+    $expanded = $configured.Trim().Trim('"')
+    $expanded = [regex]::Replace($expanded, '%SystemDrive%', $drive, 'IgnoreCase')
+    $expanded = [regex]::Replace($expanded, '%(SystemRoot|windir)%', ($drive + '\Windows'), 'IgnoreCase')
+    $expanded = [regex]::Replace($expanded, '%ProgramFiles%', ($drive + '\Program Files'), 'IgnoreCase')
+    if ($expanded.StartsWith('\\?\')) {
+        $expanded = $expanded.Substring(4)
+    }
+    $expanded = $expanded.Replace('/', '\')
+    $result.ExpandedPath = $expanded
+
+    if ($expanded -match '%[^%\\]+%') {
+        $result.Reason = "The path uses an environment variable Ibis cannot expand offline: $expanded"
+        return [pscustomobject]$result
+    }
+    if ($expanded.StartsWith('\\')) {
+        $result.Reason = "The path is on a network share: $expanded"
+        return [pscustomobject]$result
+    }
+
+    $driveMatch = [regex]::Match($expanded, '^([A-Za-z]):(\\.*)?$')
+    if (-not $driveMatch.Success) {
+        $result.Reason = "The path is not an absolute Windows path: $expanded"
+        return [pscustomobject]$result
+    }
+
+    if (-not $driveMatch.Groups[1].Value.Equals($drive.Substring(0, 1), [System.StringComparison]::OrdinalIgnoreCase)) {
+        $result.Reason = "The path is on drive $($driveMatch.Groups[1].Value.ToUpperInvariant()):, not the system drive this evidence holds. Collect that volume to get these files."
+        return [pscustomobject]$result
+    }
+
+    $relative = $driveMatch.Groups[2].Value.Trim('\')
+    $result.EvidencePath = if ($relative) { [System.IO.Path]::Combine($SourceRoot, $relative) } else { $SourceRoot }
+    $result.InEvidence = $true
+    [pscustomobject]$result
+}
+
+function Read-IbisXmlDocument {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LiteralPath
+    )
+
+    # Evidence files are untrusted: no DTD processing and no external entities.
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $reader = [System.Xml.XmlReader]::Create($LiteralPath, $settings)
+    try {
+        $document = New-Object System.Xml.XmlDocument
+        $document.XmlResolver = $null
+        $document.Load($reader)
+    }
+    finally {
+        $reader.Dispose()
+    }
+
+    # XmlDocument is enumerable; the comma stops PowerShell unrolling it.
+    , $document
+}
+
+function Get-IbisXmlAttributeValue {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [System.Xml.XmlNode]$Node,
+
+        [Parameter(Mandatory = $true)]
+        [string]$XPath
+    )
+
+    if ($null -eq $Node) {
+        return $null
+    }
+
+    $selected = $Node.SelectSingleNode($XPath)
+    if ($null -eq $selected) {
+        return $null
+    }
+
+    [string]$selected.Value
+}
+
+function Get-IbisIisApplicationHostSummary {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ApplicationHostConfigPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$SourceRoot
+    )
+
+    $document = Read-IbisXmlDocument -LiteralPath $ApplicationHostConfigPath
+    $sitesNode = $document.SelectSingleNode('/configuration/system.applicationHost/sites')
+    $logNode = $document.SelectSingleNode('/configuration/system.applicationHost/log')
+    $defaultLogRoot = '%SystemDrive%\inetpub\logs\LogFiles'
+
+    $defaultWebLogDirectory = Get-IbisXmlAttributeValue -Node $sitesNode -XPath 'siteDefaults/logFile/@directory'
+    if ([string]::IsNullOrWhiteSpace($defaultWebLogDirectory)) { $defaultWebLogDirectory = $defaultLogRoot }
+    $defaultWebLogFormat = Get-IbisXmlAttributeValue -Node $sitesNode -XPath 'siteDefaults/logFile/@logFormat'
+    if ([string]::IsNullOrWhiteSpace($defaultWebLogFormat)) { $defaultWebLogFormat = 'W3C' }
+    $defaultWebLogEnabled = Get-IbisXmlAttributeValue -Node $sitesNode -XPath 'siteDefaults/logFile/@enabled'
+    $defaultFtpLogDirectory = Get-IbisXmlAttributeValue -Node $sitesNode -XPath 'siteDefaults/ftpServer/logFile/@directory'
+    if ([string]::IsNullOrWhiteSpace($defaultFtpLogDirectory)) { $defaultFtpLogDirectory = $defaultLogRoot }
+    $defaultTraceDirectory = Get-IbisXmlAttributeValue -Node $sitesNode -XPath 'siteDefaults/traceFailedRequestsLogging/@directory'
+    if ([string]::IsNullOrWhiteSpace($defaultTraceDirectory)) { $defaultTraceDirectory = '%SystemDrive%\inetpub\logs\FailedReqLogFiles' }
+
+    # Central logging puts every site in one W3SVC folder instead of W3SVC<id>.
+    $centralLogFileMode = Get-IbisXmlAttributeValue -Node $logNode -XPath '@centralLogFileMode'
+    if ([string]::IsNullOrWhiteSpace($centralLogFileMode)) { $centralLogFileMode = 'Site' }
+    $centralW3CDirectory = Get-IbisXmlAttributeValue -Node $logNode -XPath 'centralW3CLogFile/@directory'
+    if ([string]::IsNullOrWhiteSpace($centralW3CDirectory)) { $centralW3CDirectory = $defaultLogRoot }
+    $centralBinaryDirectory = Get-IbisXmlAttributeValue -Node $logNode -XPath 'centralBinaryLogFile/@directory'
+    if ([string]::IsNullOrWhiteSpace($centralBinaryDirectory)) { $centralBinaryDirectory = $defaultLogRoot }
+
+    $traceDirectories = @($defaultTraceDirectory)
+    $sites = @()
+    $siteNodes = @()
+    if ($null -ne $sitesNode) {
+        $siteNodes = @($sitesNode.SelectNodes('site'))
+    }
+
+    foreach ($siteNode in $siteNodes) {
+        $siteId = Get-IbisXmlAttributeValue -Node $siteNode -XPath '@id'
+        $siteName = Get-IbisXmlAttributeValue -Node $siteNode -XPath '@name'
+        $bindings = @($siteNode.SelectNodes('bindings/binding') | ForEach-Object {
+            [pscustomobject]@{ Protocol = [string]$_.GetAttribute('protocol'); Information = [string]$_.GetAttribute('bindingInformation') }
+        })
+        $bindingText = (@($bindings | ForEach-Object { '{0} {1}' -f $_.Protocol, $_.Information }) -join '; ')
+        $protocols = @($bindings | ForEach-Object { $_.Protocol.ToLowerInvariant() } | Select-Object -Unique)
+
+        $physicalPaths = @()
+        $rootPhysicalPath = $null
+        foreach ($applicationNode in @($siteNode.SelectNodes('application'))) {
+            $applicationPath = [string]$applicationNode.GetAttribute('path')
+            foreach ($directoryNode in @($applicationNode.SelectNodes('virtualDirectory'))) {
+                $physicalPath = [string]$directoryNode.GetAttribute('physicalPath')
+                if ([string]::IsNullOrWhiteSpace($physicalPath)) { continue }
+                if ($applicationPath -eq '/' -and [string]$directoryNode.GetAttribute('path') -eq '/') {
+                    $rootPhysicalPath = $physicalPath
+                }
+                if ($physicalPaths -notcontains $physicalPath) { $physicalPaths += $physicalPath }
+            }
+        }
+        $rootResolution = Resolve-IbisIisEvidencePath -SourceRoot $SourceRoot -Path $rootPhysicalPath
+        $physicalResolutions = @($physicalPaths | ForEach-Object { Resolve-IbisIisEvidencePath -SourceRoot $SourceRoot -Path $_ })
+
+        $siteTraceDirectory = Get-IbisXmlAttributeValue -Node $siteNode -XPath 'traceFailedRequestsLogging/@directory'
+        if (-not [string]::IsNullOrWhiteSpace($siteTraceDirectory) -and $traceDirectories -notcontains $siteTraceDirectory) {
+            $traceDirectories += $siteTraceDirectory
+        }
+
+        # A site gets one log service per kind of binding: W3SVC<id> for
+        # http/https, FTPSVC<id> for ftp. A site with neither (for example a
+        # net.tcp-only site) still gets a W3SVC row so it is not lost.
+        $kinds = @()
+        if (@($protocols | Where-Object { $_ -ne 'ftp' }).Count -gt 0 -or $protocols.Count -eq 0) { $kinds += 'web' }
+        if ($protocols -contains 'ftp') { $kinds += 'ftp' }
+
+        foreach ($kind in $kinds) {
+            if ($kind -eq 'ftp') {
+                $service = 'FTPSVC' + $siteId
+                $logDirectory = Get-IbisXmlAttributeValue -Node $siteNode -XPath 'ftpServer/logFile/@directory'
+                if ([string]::IsNullOrWhiteSpace($logDirectory)) { $logDirectory = $defaultFtpLogDirectory }
+                $logFormat = 'W3C'
+                $logEnabled = Get-IbisXmlAttributeValue -Node $siteNode -XPath 'ftpServer/logFile/@enabled'
+                $logMode = 'Site'
+                $logFolderName = $service
+            }
+            else {
+                $service = 'W3SVC' + $siteId
+                $logDirectory = Get-IbisXmlAttributeValue -Node $siteNode -XPath 'logFile/@directory'
+                if ([string]::IsNullOrWhiteSpace($logDirectory)) { $logDirectory = $defaultWebLogDirectory }
+                $logFormat = Get-IbisXmlAttributeValue -Node $siteNode -XPath 'logFile/@logFormat'
+                if ([string]::IsNullOrWhiteSpace($logFormat)) { $logFormat = $defaultWebLogFormat }
+                $logEnabled = Get-IbisXmlAttributeValue -Node $siteNode -XPath 'logFile/@enabled'
+                if ([string]::IsNullOrWhiteSpace($logEnabled)) { $logEnabled = $defaultWebLogEnabled }
+                $logMode = $centralLogFileMode
+                $logFolderName = $service
+                if ($centralLogFileMode -eq 'CentralW3C') {
+                    $logDirectory = $centralW3CDirectory
+                    $logFormat = 'W3C'
+                    $logFolderName = 'W3SVC'
+                }
+                elseif ($centralLogFileMode -eq 'CentralBinary') {
+                    $logDirectory = $centralBinaryDirectory
+                    $logFormat = 'Binary'
+                    $logFolderName = 'W3SVC'
+                }
+            }
+
+            if ([string]::IsNullOrWhiteSpace($logEnabled)) { $logEnabled = 'true' }
+            $logFolder = ($logDirectory.TrimEnd('\') + '\' + $logFolderName)
+            $logResolution = Resolve-IbisIisEvidencePath -SourceRoot $SourceRoot -Path $logFolder
+
+            $sites += [pscustomobject]@{
+                Service = $service
+                SiteId = $siteId
+                SiteName = $siteName
+                Protocols = ($protocols -join ', ')
+                Bindings = $bindingText
+                PhysicalPath = $rootPhysicalPath
+                PhysicalPathInEvidence = [bool]$rootResolution.InEvidence
+                PhysicalPathEvidence = $rootResolution.EvidencePath
+                OtherPhysicalPaths = (@($physicalPaths | Where-Object { $_ -ne $rootPhysicalPath }) -join '; ')
+                LogEnabled = $logEnabled
+                LogFormat = $logFormat
+                LogMode = $logMode
+                LogFolder = $logFolder
+                LogFolderInEvidence = [bool]$logResolution.InEvidence
+                LogFolderEvidence = $logResolution.EvidencePath
+                LogFolderNote = $logResolution.Reason
+                PhysicalPathResolutions = $physicalResolutions
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Path = $ApplicationHostConfigPath
+        CentralLogFileMode = $centralLogFileMode
+        Sites = @($sites)
+        FailedRequestTraceDirectories = @($traceDirectories | ForEach-Object { Resolve-IbisIisEvidencePath -SourceRoot $SourceRoot -Path $_ })
+        HasStoredCredentials = ($document.SelectNodes("//@*[local-name()='password' and string-length(.) > 0]").Count -gt 0)
+    }
+}
+
+function Get-IbisIisConfigArtifact {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourceRoot,
+
+        [AllowEmptyCollection()]
+        [string[]]$WebRootPaths = @(),
+
+        [AllowEmptyCollection()]
+        [string[]]$FailedRequestTracePaths = @()
+    )
+
+    $rootText = $SourceRoot.TrimEnd('\')
+    $artifacts = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+
+    $add = {
+        param([System.IO.FileInfo]$File, [string]$Category)
+        $key = $File.FullName.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { return }
+        $seen[$key] = $true
+        $relative = $File.Name
+        if ($File.FullName.StartsWith($rootText + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $relative = $File.FullName.Substring($rootText.Length + 1)
+        }
+        $artifacts.Add([pscustomobject]@{
+            Category = $Category
+            SourcePath = $File.FullName
+            RelativePath = $relative
+            Length = $File.Length
+        })
+    }
+
+    $configDirectory = Get-IbisIisConfigPath -SourceRoot $SourceRoot
+    if (Test-Path -LiteralPath $configDirectory -PathType Container) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $configDirectory -Filter '*.config' -File -Force -ErrorAction SilentlyContinue)) {
+            & $add $file 'IISConfig'
+        }
+    }
+
+    $historyDirectory = [System.IO.Path]::Combine($SourceRoot, 'inetpub\history')
+    if (Test-Path -LiteralPath $historyDirectory -PathType Container) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $historyDirectory -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+            & $add $file 'IISConfigHistory'
+        }
+    }
+
+    $webRoots = @([System.IO.Path]::Combine($SourceRoot, 'inetpub\wwwroot')) + @($WebRootPaths)
+    foreach ($webRoot in @($webRoots | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $webRoot -PathType Container)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $webRoot -Filter 'web.config' -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+            & $add $file 'WebConfig'
+        }
+    }
+
+    $dotNetRoot = [System.IO.Path]::Combine($SourceRoot, 'Windows\Microsoft.NET')
+    if (Test-Path -LiteralPath $dotNetRoot -PathType Container) {
+        foreach ($frameworkDirectory in @(Get-ChildItem -LiteralPath $dotNetRoot -Directory -Filter 'Framework*' -Force -ErrorAction SilentlyContinue)) {
+            foreach ($versionDirectory in @(Get-ChildItem -LiteralPath $frameworkDirectory.FullName -Directory -Filter 'v*' -Force -ErrorAction SilentlyContinue)) {
+                foreach ($name in @('web.config', 'machine.config')) {
+                    $candidate = [System.IO.Path]::Combine($versionDirectory.FullName, 'Config', $name)
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                        & $add (Get-Item -LiteralPath $candidate -Force) 'DotNetConfig'
+                    }
+                }
+            }
+        }
+    }
+
+    $traceRoots = @([System.IO.Path]::Combine($SourceRoot, 'inetpub\logs\FailedReqLogFiles')) + @($FailedRequestTracePaths)
+    foreach ($traceRoot in @($traceRoots | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $traceRoot -PathType Container)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $traceRoot -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+            & $add $file 'FailedRequestTrace'
+        }
+    }
+
+    $artifacts.ToArray()
+}
+
+function Invoke-IbisIisConfig {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourceRoot,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputRoot,
+
+        [string]$Hostname = 'HOST'
+    )
+
+    $safeHost = ConvertTo-IbisSafeFileName -Value $Hostname -DefaultValue ''
+    $hostOutputRoot = Get-IbisHostOutputRoot -OutputRoot $OutputRoot -Hostname $safeHost
+    $outputDirectory = Get-IbisIisToolOutputDirectory -OutputRoot $OutputRoot -Hostname $safeHost -ToolFolder 'Config'
+    $workingsDirectory = Join-Path $outputDirectory '_Working'
+    $configDirectory = Get-IbisIisConfigPath -SourceRoot $SourceRoot
+    $applicationHostPath = [System.IO.Path]::Combine($configDirectory, 'applicationHost.config')
+
+    $warnings = @()
+    $summary = $null
+    if (Test-Path -LiteralPath $applicationHostPath -PathType Leaf) {
+        try {
+            $summary = Get-IbisIisApplicationHostSummary -ApplicationHostConfigPath $applicationHostPath -SourceRoot $SourceRoot
+        }
+        catch {
+            $warnings += "applicationHost.config could not be read as XML, so the site table is missing and only default paths were searched: $($_.Exception.Message)"
+        }
+    }
+
+    $sites = @()
+    $webRootPaths = @()
+    $tracePaths = @()
+    if ($null -ne $summary) {
+        $sites = @($summary.Sites)
+        foreach ($site in $sites) {
+            foreach ($resolution in @($site.PhysicalPathResolutions)) {
+                if ($resolution.InEvidence) { $webRootPaths += $resolution.EvidencePath }
+            }
+        }
+        $tracePaths = @($summary.FailedRequestTraceDirectories | Where-Object { $_.InEvidence } | ForEach-Object { $_.EvidencePath })
+    }
+
+    $artifacts = @(Get-IbisIisConfigArtifact -SourceRoot $SourceRoot -WebRootPaths $webRootPaths -FailedRequestTracePaths $tracePaths)
+    if ($artifacts.Count -eq 0) {
+        return [pscustomobject]@{
+            ModuleId = 'iis-config'
+            Status = 'Skipped'
+            SourceDirectory = $configDirectory
+            HostOutputRoot = $hostOutputRoot
+            OutputDirectory = $outputDirectory
+            JsonPath = $null
+            Message = 'No IIS configuration, config history, web.config, or Failed Request Tracing files were found.'
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $workingsDirectory)) { New-Item -ItemType Directory -Path $workingsDirectory -Force | Out-Null }
+
+    $copied = @()
+    $failedCopies = @()
+    foreach ($artifact in $artifacts) {
+        $destinationPath = [System.IO.Path]::Combine($outputDirectory, $artifact.RelativePath)
+        try {
+            $destinationParent = Split-Path -Path $destinationPath -Parent
+            if (-not (Test-Path -LiteralPath $destinationParent)) { New-Item -ItemType Directory -Path $destinationParent -Force | Out-Null }
+            $copiedFile = Copy-IbisEvidenceFile -SourcePath $artifact.SourcePath -DestinationPath $destinationPath
+            $copied += [pscustomobject]@{
+                Category = $artifact.Category
+                SourcePath = $artifact.SourcePath
+                DestinationPath = $copiedFile.FullName
+                Length = $copiedFile.Length
+                Sha256 = (Get-FileHash -LiteralPath $copiedFile.FullName -Algorithm SHA256).Hash
+            }
+        }
+        catch {
+            $failedCopies += [pscustomobject]@{
+                Category = $artifact.Category
+                SourcePath = $artifact.SourcePath
+                DestinationPath = $destinationPath
+                Message = $_.Exception.Message
+            }
+        }
+    }
+    if ($failedCopies.Count -gt 0) {
+        $warnings += "$($failedCopies.Count) file(s) could not be copied. See FailedCopies in the summary JSON."
+    }
+
+    $sitesCsvPath = $null
+    if ($sites.Count -gt 0) {
+        $sitesCsvPath = Join-Path $outputDirectory (New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'IIS-Sites.csv')
+        # Windows PowerShell 5.1 adds a #TYPE line unless told not to;
+        # PowerShell 7 never adds it and warns that the switch is obsolete.
+        $csvOptions = @{ LiteralPath = $sitesCsvPath; Encoding = 'UTF8' }
+        if ($PSVersionTable.PSVersion.Major -lt 6) { $csvOptions['NoTypeInformation'] = $true }
+        $sites | Select-Object Service, SiteId, SiteName, Protocols, Bindings, PhysicalPath, PhysicalPathInEvidence, OtherPhysicalPaths, LogEnabled, LogFormat, LogMode, LogFolder, LogFolderInEvidence, LogFolderNote |
+            Export-Csv @csvOptions
+
+        foreach ($site in $sites) {
+            if (-not $site.LogFolderInEvidence) {
+                $warnings += "$($site.Service) ($($site.SiteName)) logs to $($site.LogFolder). $($site.LogFolderNote)"
+            }
+            foreach ($resolution in @($site.PhysicalPathResolutions | Where-Object { -not $_.InEvidence })) {
+                $warnings += "$($site.Service) ($($site.SiteName)) serves content from $($resolution.ConfiguredPath), which is not in this evidence, so web.config files there were not copied. $($resolution.Reason)"
+            }
+            if ($site.LogMode -eq 'CentralBinary') {
+                $warnings += "$($site.Service) ($($site.SiteName)) uses central binary logging (.ibl files), which is not W3C text."
+            }
+        }
+    }
+    if ($null -ne $summary -and $summary.HasStoredCredentials) {
+        $warnings += 'applicationHost.config holds stored credentials (normally encrypted). Treat the IIS config output as sensitive.'
+    }
+    $warnings = @($warnings | Select-Object -Unique)
+
+    $categoryCounts = [ordered]@{}
+    foreach ($group in @($copied | Group-Object Category)) {
+        $categoryCounts[$group.Name] = $group.Count
+    }
+
+    $summaryPath = Join-Path $workingsDirectory (New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'IIS-Config.json')
+    $payload = [pscustomobject]@{
+        ModuleId = 'iis-config'
+        Created = (Get-Date).ToString('s')
+        SourceRoot = $SourceRoot
+        SourceDirectory = $configDirectory
+        HostOutputRoot = $hostOutputRoot
+        OutputDirectory = $outputDirectory
+        WorkingsDirectory = $workingsDirectory
+        SitesCsvPath = $sitesCsvPath
+        CentralLogFileMode = if ($summary) { $summary.CentralLogFileMode } else { $null }
+        Sites = @($sites | Select-Object Service, SiteId, SiteName, Protocols, Bindings, PhysicalPath, PhysicalPathInEvidence, PhysicalPathEvidence, OtherPhysicalPaths, LogEnabled, LogFormat, LogMode, LogFolder, LogFolderInEvidence, LogFolderEvidence, LogFolderNote)
+        CopiedCountByCategory = $categoryCounts
+        CopiedFiles = @($copied)
+        FailedCopies = @($failedCopies)
+        Warnings = @($warnings)
+    }
+    $payload | ConvertTo-Json -Depth 8 | Out-File -LiteralPath $summaryPath -Encoding UTF8
+
+    $categoryText = (@($categoryCounts.Keys | ForEach-Object { '{0} {1}' -f $categoryCounts[$_], $_ }) -join ', ')
+    $status = 'Completed'
+    $message = "IIS config copy-out completed: $($copied.Count) file(s) copied ($categoryText), $($sites.Count) site log service(s) listed."
+    if ($copied.Count -eq 0) {
+        $status = 'Failed'
+        $message = "IIS files were found, but none could be copied. See the summary JSON for details."
+    }
+    elseif ($warnings.Count -gt 0) {
+        $status = 'Completed With Warnings'
+        $message = "$message $($warnings.Count) warning(s): $($warnings[0])"
+    }
+
+    [pscustomobject]@{
+        ModuleId = 'iis-config'
+        Status = $status
+        SourceDirectory = $configDirectory
+        HostOutputRoot = $hostOutputRoot
+        OutputDirectory = $outputDirectory
+        OutputPath = $sitesCsvPath
+        JsonPath = $summaryPath
+        Message = $message
+    }
+}
+
 function Get-IbisRegexValue {
     [CmdletBinding()]
     param(
@@ -8936,6 +9465,13 @@ Export-ModuleMember -Function Invoke-IbisForensicWebHistory
 Export-ModuleMember -Function Get-IbisParseUsbArgumentList
 Export-ModuleMember -Function Move-IbisParseUsbOutput
 Export-ModuleMember -Function Invoke-IbisParseUsbArtifacts
+Export-ModuleMember -Function Get-IbisIisToolOutputDirectory
+Export-ModuleMember -Function Get-IbisIisConfigPath
+Export-ModuleMember -Function Resolve-IbisIisEvidencePath
+Export-ModuleMember -Function Read-IbisXmlDocument
+Export-ModuleMember -Function Get-IbisIisApplicationHostSummary
+Export-ModuleMember -Function Get-IbisIisConfigArtifact
+Export-ModuleMember -Function Invoke-IbisIisConfig
 Export-ModuleMember -Function Get-IbisRegexValue
 Export-ModuleMember -Function ConvertFrom-IbisSystemSummaryRegRipperOutput
 Export-ModuleMember -Function Format-IbisSystemSummaryText
