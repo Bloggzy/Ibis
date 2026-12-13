@@ -1,6 +1,6 @@
 ﻿{
   "name": "Ibis",
-  "version": "0.8.1",
+  "version": "0.8.7",
   "defaultToolsRoot": "C:\\DFIR\\Tools",
   "defaultSourceRoot": "C:\\Source\\Evidence",
   "defaultOutputRoot": "C:\\Export\\Output",
@@ -129,6 +129,30 @@
       "status": "implemented"
     },
     {
+      "id": "juntei",
+      "name": "Juntei (full collection)",
+      "group": "Cross-artefact analysis",
+      "hint": "Discover Windows systems and parse collected artefacts into CSV by computer and category. Can produce large, sensitive results. Juntei Sigma applies to IIS only.",
+      "enabledByDefault": false,
+      "status": "implemented"
+    },
+    {
+      "id": "juntei-timeline",
+      "name": "Juntei sorted timeline",
+      "group": "Cross-artefact analysis",
+      "hint": "Sort this run's full Juntei collection by UTC time into a compressed CSV. Includes IIS alerts, omits routine requests and needs extra working space.",
+      "enabledByDefault": false,
+      "status": "implemented"
+    },
+    {
+      "id": "juntei-persistence",
+      "name": "Juntei Persistence Hunter",
+      "group": "Startup and persistence",
+      "hint": "Hunt offline persistence across collected systems. Use the adjacent options button to set severity, YAML profile, timestamp correlation and coverage.",
+      "enabledByDefault": false,
+      "status": "implemented"
+    },
+    {
       "id": "iis-config",
       "name": "IIS config copy-out",
       "group": "IIS logs",
@@ -142,6 +166,14 @@
       "group": "IIS logs",
       "hint": "Checks every IIS log, then runs Log Parser 2.2 once per service folder (W3SVC, FTPSVC, SMTPSVC, HTTPERR) to write one CSV per service. Broken rows are left out and listed in a RejectedRows CSV. Log times are UTC by default.",
       "enabledByDefault": true,
+      "status": "implemented"
+    },
+    {
+      "id": "iis-juntei",
+      "name": "Juntei (IIS access logs)",
+      "group": "IIS logs",
+      "hint": "Parses original W3C web logs per site. Juntei Sigma checks for NemesIIS, IIS2Bleed and other web indicators. Review matches against the source and host evidence.",
+      "enabledByDefault": false,
       "status": "implemented"
     },
     {

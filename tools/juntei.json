@@ -1,0 +1,14 @@
+{
+  "id": "juntei",
+  "name": "Juntei",
+  "executablePath": "Juntei\\juntei.exe",
+  "installDirectory": "Juntei",
+  "packageType": "zip",
+  "downloadUrl": "latest-release",
+  "githubRepo": "Yamato-Security/juntei",
+  "assetPattern": "juntei-*-win-x64.zip",
+  "renameExecutablePattern": "juntei*.exe",
+  "renameExecutableTo": "juntei.exe",
+  "manualUrl": "https://github.com/Yamato-Security/juntei/releases/latest",
+  "notes": "IIS W3C parsing and optional offline Sigma scanning require Juntei 1.3.0 or later. Select Juntei and update to refresh the executable and its bundled rules together."
+}

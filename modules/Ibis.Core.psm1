@@ -2181,6 +2181,9 @@ function Invoke-IbisInstallTool {
             $publishedExecutableRelativePath = $null
             if ($ToolDefinition.renameExecutablePattern) {
                 $stagedCandidates = @(Get-IbisExecutableRenameCandidate -InstallDirectory $publishSource -Pattern $ToolDefinition.renameExecutablePattern)
+                if ($ToolDefinition.id -eq 'juntei' -and $stagedCandidates.Count -ne 1) {
+                    throw "Expected one Juntei executable in the staged ZIP, found $($stagedCandidates.Count). The existing installation was left in place."
+                }
                 if ($stagedCandidates.Count -eq 1) {
                     $publishedExecutableRelativePath = $stagedCandidates[0].FullName.Substring($publishSource.Length).TrimStart('\', '/')
                 }
@@ -8895,6 +8898,96 @@ using System.Text;
 
 namespace IbisIis
 {
+    // A rotation normally has one contiguous run of request lines per header.
+    // Keep ranges, not request bodies. Unexpected ordering forces a site pass.
+    public sealed class RequestLines
+    {
+        private readonly List<long> starts = new List<long>();
+        private readonly List<long> ends = new List<long>();
+        private bool valid = true;
+        public long Count { get; private set; }
+
+        private void Add(long line)
+        {
+            if (!valid) { return; }
+            int last = ends.Count - 1;
+            if (last >= 0 && line <= ends[last]) { valid = false; return; }
+            if (last >= 0 && line == ends[last] + 1) { ends[last] = line; }
+            else {
+                if (starts.Count >= 4096) { valid = false; return; }
+                starts.Add(line);
+                ends.Add(line);
+            }
+            Count++;
+        }
+
+        public bool Contains(long line)
+        {
+            if (!valid) { return false; }
+            int i = starts.BinarySearch(line);
+            return i >= 0 || (~i > 0 && line <= ends[~i - 1]);
+        }
+
+        // Juntei writes one physical CSV line per IIS request. Decode only
+        // the prefix through SourceLine, leaving the large JSON field untouched.
+        private static string Field(string row, ref int offset)
+        {
+            int start = offset;
+            if (offset >= row.Length) { throw new InvalidDataException("Short IIS CSV row."); }
+            if (row[offset] != '"') {
+                int end = row.IndexOf(',', offset);
+                if (end < 0) { end = row.Length; }
+                offset = end + 1;
+                return row.Substring(start, end - start);
+            }
+            while (++offset < row.Length) {
+                if (row[offset] != '"') { continue; }
+                if (offset + 1 < row.Length && row[offset + 1] == '"') { offset++; continue; }
+                if (offset + 1 < row.Length && row[offset + 1] != ',') { break; }
+                string value = row.Substring(start + 1, offset - start - 1);
+                offset += 2;
+                return value.Replace("\"\"", "\"");
+            }
+            throw new InvalidDataException("Unsupported quoted IIS source reference.");
+        }
+
+        public static Dictionary<string,RequestLines> Read(string path, string root, Func<bool> cancelled)
+        {
+            var files = new Dictionary<string,RequestLines>(StringComparer.OrdinalIgnoreCase);
+            using (var reader = new StreamReader(path, new UTF8Encoding(false, true), true, 65536)) {
+                string header = reader.ReadLine() ?? "";
+                if (!header.StartsWith("Comp,Timestamp,SourceFile,SourceLine,", StringComparison.Ordinal)) {
+                    throw new InvalidDataException("Unrecognised IIS request header.");
+                }
+                string row, previous = null;
+                RequestLines lines = null;
+                long rows = 0;
+                while ((row = reader.ReadLine()) != null) {
+                    if ((rows++ % 4096) == 0 && cancelled()) { throw new OperationCanceledException("Cancelled during IIS coverage check."); }
+                    int offset = 0;
+                    Field(row, ref offset); // Comp
+                    Field(row, ref offset); // Timestamp
+                    string source = Field(row, ref offset);
+                    long number;
+                    if (!long.TryParse(Field(row, ref offset), out number) || number <= 0 || offset > row.Length) {
+                        throw new InvalidDataException("Invalid IIS source line.");
+                    }
+                    if (source != previous) {
+                        if (source.Length == 0 || Path.IsPathRooted(source) || source.Contains(":") ||
+                            Array.IndexOf(source.Split('/', '\\'), "..") >= 0) {
+                            throw new InvalidDataException("Invalid IIS source path.");
+                        }
+                        string key = Path.GetFullPath(Path.Combine(root, source));
+                        if (!files.TryGetValue(key, out lines)) { files.Add(key, lines = new RequestLines()); }
+                        previous = source;
+                    }
+                    lines.Add(number);
+                }
+            }
+            return files;
+        }
+    }
+
     public class W3CBadRow
     {
         public long LineNumber;
@@ -9079,6 +9172,11 @@ namespace IbisIis
 
         public static W3CScanResult Scan(string path, int maxBadRowsKept)
         {
+            return Scan(path, maxBadRowsKept, null, null);
+        }
+
+        public static W3CScanResult Scan(string path, int maxBadRowsKept, RequestLines expected, Func<bool> cancelled)
+        {
             W3CScanResult result = new W3CScanResult();
             result.Path = path;
             string signature = null;
@@ -9092,6 +9190,9 @@ namespace IbisIis
                 foreach (Line line in ReadLines(stream))
                 {
                     lineNumber++;
+                    if (cancelled != null && lineNumber % 4096 == 0 && cancelled()) {
+                        throw new OperationCanceledException("Cancelled while checking the original IIS log.");
+                    }
                     result.EndsWithNewline = line.HadNewline;
                     int start = ContentStart(line.Bytes, lineNumber);
                     if (!line.Oversize && IsBlank(line.Bytes, start)) { continue; }
@@ -9121,6 +9222,7 @@ namespace IbisIis
                     string reason = CheckRow(line, start, signature, fieldCount);
                     if (reason == null)
                     {
+                        if (expected != null && !expected.Contains(lineNumber)) { return null; }
                         result.DataRowCount++;
                         segment.RowCount++;
                         continue;
@@ -9696,6 +9798,28 @@ function Write-IbisIisLogParserPartsNote {
     $notePath
 }
 
+function Get-IbisIisLogDiscovery {
+    param([Parameter(Mandatory = $true)][string]$SourceRoot)
+
+    $applicationHostPath = [System.IO.Path]::Combine((Get-IbisIisConfigPath -SourceRoot $SourceRoot), 'applicationHost.config')
+    $warnings = @()
+    $applicationHost = $null
+    if (Test-Path -LiteralPath $applicationHostPath -PathType Leaf) {
+        try {
+            $applicationHost = Get-IbisIisApplicationHostSummary -ApplicationHostConfigPath $applicationHostPath -SourceRoot $SourceRoot
+        }
+        catch {
+            $warnings += "applicationHost.config could not be read as XML, so only the default log folders were searched: $($_.Exception.Message)"
+        }
+    }
+
+    $discovery = Get-IbisIisLogLocation -SourceRoot $SourceRoot -ApplicationHostSummary $applicationHost
+    foreach ($site in @($discovery.OffEvidence)) {
+        $warnings += "$($site.Service) ($($site.SiteName)) logs to $($site.LogFolder). $($site.LogFolderNote)"
+    }
+    [pscustomobject]@{ Locations = $discovery.Locations; Warnings = $warnings }
+}
+
 function Invoke-IbisIisLogParser {
     [CmdletBinding()]
     param(
@@ -9726,23 +9850,8 @@ function Invoke-IbisIisLogParser {
     $hostOutputRoot = Get-IbisHostOutputRoot -OutputRoot $OutputRoot -Hostname $safeHost
     $outputDirectory = Get-IbisIisToolOutputDirectory -OutputRoot $OutputRoot -Hostname $safeHost -ToolFolder 'LogParser'
     $workingsDirectory = Join-Path $outputDirectory '_Working'
-    $applicationHostPath = [System.IO.Path]::Combine((Get-IbisIisConfigPath -SourceRoot $SourceRoot), 'applicationHost.config')
-
-    $warnings = @()
-    $applicationHost = $null
-    if (Test-Path -LiteralPath $applicationHostPath -PathType Leaf) {
-        try {
-            $applicationHost = Get-IbisIisApplicationHostSummary -ApplicationHostConfigPath $applicationHostPath -SourceRoot $SourceRoot
-        }
-        catch {
-            $warnings += "applicationHost.config could not be read as XML, so only the default log folders were searched: $($_.Exception.Message)"
-        }
-    }
-
-    $discovery = Get-IbisIisLogLocation -SourceRoot $SourceRoot -ApplicationHostSummary $applicationHost
-    foreach ($site in @($discovery.OffEvidence)) {
-        $warnings += "$($site.Service) ($($site.SiteName)) logs to $($site.LogFolder). $($site.LogFolderNote)"
-    }
+    $discovery = Get-IbisIisLogDiscovery -SourceRoot $SourceRoot
+    $warnings = @($discovery.Warnings)
 
     $locations = @($discovery.Locations | Where-Object {
         @(Get-ChildItem -LiteralPath $_.Path -Filter '*.log' -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }).Count -gt 0
@@ -9985,6 +10094,1448 @@ function Invoke-IbisIisLogParser {
         JsonPath = $summaryPath
         Message = $message
     }
+}
+
+function Get-IbisResultTopic {
+    param([string]$Category, [string]$Artifact)
+
+    if ($Artifact -eq 'iis') { return 'IIS web activity' }
+    if ($Artifact -eq 'auditpol') { return 'Audit policies' }
+    if ($Artifact -eq 'app-history') { return 'Application history' }
+    switch ($Category) {
+        'Accounts' { 'Account usage' }
+        'Applications' { 'Installed programs' }
+        'BrowserActivity' { 'Browser activity' }
+        'Communication' { 'Communication' }
+        'ExternalDevices' { 'External devices' }
+        'FileAndFolderOpening' { 'File and folder opening' }
+        'FileExistence' { 'File system and existence' }
+        'FileSystem' { 'File system and existence' }
+        'LateralMovement' { 'Lateral movement' }
+        'NetworkActivity' { 'Network activity' }
+        'Persistence' { 'Startup and persistence' }
+        'ProcessExecution' { 'Process execution' }
+        'Registry' { 'Registry' }
+        'SecurityProducts' { 'Security products' }
+        'ShellHistory' { 'Shell history' }
+        'SystemInformation' { 'System information' }
+        default { if ($Category) { $Category } else { 'Other results' } }
+    }
+}
+
+function Get-IbisIndexRelativePath {
+    param([string]$Root, [string]$Path)
+
+    if (-not $Path -or -not (Test-IbisPathInsideRoot -Path $Path -RootPath $Root)) { return }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($full -eq $Root -or -not (Test-Path -LiteralPath $full)) { return }
+    $entry = Get-Item -LiteralPath $full -Force
+    while ($entry -and $entry.FullName.TrimEnd('\') -ne $Root) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+        if ($entry -is [IO.FileInfo]) { $entry = $entry.Directory } else { $entry = $entry.Parent }
+    }
+    if ($entry) { $full.Substring($Root.Length + 1) }
+}
+
+function Get-IbisResultsRow {
+    param($ModuleResults, $Modules, $SelectedIds, [string]$Root, [string]$Hostname)
+
+    $topics = @{
+        'system-summary' = 'System information'
+        'velociraptor-results' = 'Collection reports'
+        registry = 'Registry'
+        amcache = 'File system and existence'
+        appcompatcache = 'File system and existence'
+        prefetch = 'Process execution'
+        'ntfs-metadata' = 'File system and existence'
+        srum = 'Network activity'
+        'user-artifacts' = 'File and folder opening'
+        ual = 'Lateral movement'
+        eventlogs = 'Windows Event Logs'
+        'duckdb-eventlogs' = 'Windows Event Logs'
+        hayabusa = 'Windows Event Logs'
+        takajo = 'Windows Event Logs'
+        chainsaw = 'Windows Event Logs'
+        juntei = 'Collection reports'
+        'juntei-timeline' = 'Timeline'
+        'juntei-persistence' = 'Startup and persistence'
+        'iis-config' = 'IIS web activity'
+        'iis-logparser' = 'IIS web activity'
+        'iis-juntei' = 'IIS web activity'
+        'browser-history' = 'Browser activity'
+        'forensic-webhistory' = 'Browser activity'
+        usb = 'External devices'
+        boobook = 'External devices'
+    }
+    $seen = @{}
+    $makeRow = {
+        param($Topic, $Tool, $Computer, $Artifact, $Status, $Path, $Log, $Note)
+        [pscustomobject][ordered]@{
+            Topic = $Topic; Tool = $Tool; Computer = $Computer; Artifact = $Artifact
+            Status = $Status; Result = $Path; Log = $Log; Note = $Note
+        }
+    }
+    foreach ($module in $ModuleResults) {
+        $id = $module.ModuleId
+        $seen[$id] = $true
+        $topic = $topics[$id]
+        if (-not $topic) { $topic = 'Other results' }
+        $result = $module.Result
+        $status = if ($module.ErrorMessage -or -not $result) { 'Failed' } else { $result.Status }
+        $done = $status -like 'Completed*'
+        $partial = $id -eq 'juntei' -and $status -eq 'Failed' -and $result.Partial -and $result.OutputPath
+        $diagnostic = if ($module.FailureSummary) { $module.FailureSummary } else { $result.JsonPath }
+        $log = Get-IbisIndexRelativePath $Root $diagnostic
+        $path = $null
+        $note = ''
+        if ($done) {
+            $path = Get-IbisIndexRelativePath $Root $result.OutputPath
+            if (-not $path) { $path = Get-IbisIndexRelativePath $Root $result.OutputDirectory }
+        }
+        if ($partial) { $path = Get-IbisIndexRelativePath $Root $result.OutputPath }
+        if ($partial -or ($id -in 'juntei','juntei-timeline','juntei-persistence','iis-juntei' -and $done) -or
+            ($id -eq 'juntei-timeline' -and $status -eq 'Skipped')) { $note = $result.Message }
+        elseif ($status -ne 'Completed') { $note = 'Check the run log and available diagnostics.' }
+        & $makeRow $topic $module.ModuleName $Hostname 'Module' $status $path $log $note
+        if (-not $done -and -not $partial) { continue }
+
+        if ($id -eq 'juntei' -and $log) {
+            $summary = Get-Content -LiteralPath $result.JsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $parsed = if ($partial) { $summary.StagingPath } else { Join-Path $result.OutputDirectory 'Parsed' }
+            foreach ($task in $summary.Report.Tasks) {
+                $taskLog = if ($task.Log) { Get-IbisIndexRelativePath $Root (Join-Path $parsed $task.Log) }
+                $files = @($task.Files)
+                if (-not $files.Count) { $files = @('') }
+                foreach ($file in $files) {
+                    $category = $task.Category
+                    $target = $null
+                    $label = $task.Artifact
+                    $state = $task.Status
+                    $detail = ''
+                    if ($file -and $state -eq 'succeeded') {
+                        $parts = $file -split '[\\/]'
+                        if ($parts.Count -ge 3) { $category = $parts[1] }
+                        $label = $parts[-1]
+                        $target = Get-IbisIndexRelativePath $Root (Join-Path $parsed $file)
+                        if (-not $target) { $state = 'Unavailable' }
+                        if ($label -eq 'IIS-SigmaAlerts.csv') { $detail = 'Review source lines and HTTP responses. A match can be a failed attempt.' }
+                        if ($task.IisWarning) {
+                            if ($target) { $state = 'Completed With Warnings' }
+                            $detail = "$($task.IisWarning) $detail".Trim()
+                        }
+                    }
+                    if ($partial) {
+                        if ($target) { $state = 'Partial collection' }
+                        $detail = "Incomplete collection. $($task.FailureReason) $detail".Trim()
+                    }
+                    $taskTopic = Get-IbisResultTopic $category $task.Artifact
+                    & $makeRow $taskTopic 'Juntei' $task.Comp $label $state $target $taskLog $detail
+                }
+            }
+            continue
+        }
+        if ($id -eq 'iis-juntei' -and $log) {
+            $summary = Get-Content -LiteralPath $result.JsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($site in $summary.Services) {
+                if ($site.CollectionIndex) {
+                    & $makeRow $topic 'Juntei IIS' $Hostname $site.Service $site.Status $path $log 'Reused the collection tables. Filter by SourceFile.'
+                }
+                elseif ($site.Status -like 'Completed*') {
+                    foreach ($file in $site.Files) {
+                        $target = Get-IbisIndexRelativePath $Root (Join-Path $site.OutputDirectory $file)
+                        & $makeRow $topic 'Juntei IIS' $Hostname "$($site.Service) / $file" $site.Status $target $log $site.Message
+                    }
+                }
+                else { & $makeRow $topic 'Juntei IIS' $Hostname $site.Service $site.Status $null $log 'See the service diagnostics.' }
+            }
+            continue
+        }
+        if ($id -in 'juntei-timeline','velociraptor-results') { continue }
+        foreach ($file in @($module.ChangedFiles | Sort-Object -Unique)) {
+            if ($file -notmatch '\.(csv|json|jsonl|txt|tsv|gz)$' -or $file -eq $diagnostic -or $file -eq $result.OutputPath) { continue }
+            $target = Get-IbisIndexRelativePath $Root $file
+            if (-not $target -or $target -match '(^|\\)(_Working|_Ibis-Failures|_ibis-backup)\\') { continue }
+            $fileTopic = $topic
+            if ($id -eq 'user-artifacts' -and $target -match 'PSReadLine|ConsoleHost_history') { $fileTopic = 'Shell history' }
+            if ($id -eq 'srum' -and $target -match 'AppResource|AppTimeline') { $fileTopic = 'Process execution' }
+            if ($id -eq 'registry' -and $target -match 'RR-SOFTWARE-Run') { $fileTopic = 'Startup and persistence' }
+            & $makeRow $fileTopic $module.ModuleName $Hostname ([IO.Path]::GetFileName($target)) $status $target $log ''
+        }
+    }
+    foreach ($module in $Modules) {
+        if ($seen.ContainsKey($module.id) -or $module.status -ne 'implemented') { continue }
+        $state = if ($SelectedIds -contains $module.id) { 'Not run' } else { 'Not selected' }
+        $topic = if ($topics[$module.id]) { $topics[$module.id] } else { $module.group }
+        & $makeRow $topic $module.name $Hostname 'Module' $state $null $null ''
+    }
+}
+
+function ConvertTo-IbisIndexLink {
+    param([string]$RelativePath, [string]$Label)
+    if (-not $RelativePath) { return '' }
+    $url = ($RelativePath.Split('\') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+    '<a href="{0}" title="{1}">{2}</a>' -f $url, [Net.WebUtility]::HtmlEncode($RelativePath), [Net.WebUtility]::HtmlEncode($Label)
+}
+
+function Set-IbisIndexFile {
+    param([string]$Stage, [string]$Path, [string]$Backup)
+
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            [IO.File]::Replace($Stage, $Path, $Backup)
+            return
+        }
+        catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($attempt -ge 4 -or -not [IO.File]::Exists($Stage) -or [IO.File]::Exists($Backup)) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
+function Write-IbisResultsIndex {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][object[]]$ModuleResults,
+        [object[]]$Modules,
+        [string[]]$SelectedIds,
+        [Parameter(Mandatory = $true)][string]$SourceRoot,
+        [Parameter(Mandatory = $true)][string]$HostOutputRoot,
+        [string]$Hostname = ''
+    )
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Path -LiteralPath $HostOutputRoot -PathType Container)) { return }
+    $root = (Get-Item -LiteralPath $HostOutputRoot -Force).FullName.TrimEnd('\')
+    if ((Test-IbisPathInsideRoot $root $SourceRoot) -or (Test-IbisPathInsideRoot $SourceRoot $root)) { throw 'Results and evidence overlap.' }
+    $ancestor = [IO.DirectoryInfo]::new($root)
+    while ($ancestor) {
+        if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Cannot publish through a redirected folder.' }
+        $ancestor = $ancestor.Parent
+    }
+    $safeHost = ConvertTo-IbisSafeFileName -Value $Hostname -DefaultValue ''
+    $rows = @(Get-IbisResultsRow $ModuleResults $Modules $SelectedIds $root $safeHost)
+    if (-not @($rows | Where-Object { $_.Result -or $_.Log -or $_.Status -like 'Completed*' }).Count) { return }
+
+    $name = New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'Results'
+    $base = Join-Path $root $name
+    $marker = '<!-- Ibis results index v1 -->'
+    $replacePair = $false
+    $warning = ''
+    # Claim only matching generated pairs. Never replace an analyst's own Results file.
+    if ((Test-Path -LiteralPath "$base.html") -or (Test-Path -LiteralPath "$base.csv")) {
+        if (-not (Test-Path -LiteralPath "$base.html" -PathType Leaf) -or
+            -not (Test-Path -LiteralPath "$base.csv" -PathType Leaf)) {
+            $warning = 'An existing index file has no companion.'
+        }
+        else {
+            try {
+                $replacePair = -not @(Get-Item -LiteralPath "$base.html","$base.csv" -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -and
+                    (Get-Content -LiteralPath "$base.html" -TotalCount 1 -Encoding UTF8) -eq $marker -and
+                    (Get-Content -LiteralPath "$base.csv" -TotalCount 1 -Encoding UTF8) -eq '"Topic","Tool","Computer","Artifact","Status","Result","Log","Note"'
+                if (-not $replacePair) { $warning = 'Existing files were not recognised as an Ibis index.' }
+            }
+            catch { $warning = 'Could not check the existing index files.' }
+        }
+        if (-not $replacePair) {
+            $base += '-' + [guid]::NewGuid().ToString('N').Substring(0,10)
+        }
+    }
+    $csvName = [IO.Path]::GetFileName("$base.csv")
+    $heading = if ($safeHost) { [Net.WebUtility]::HtmlEncode($safeHost) } else { 'Host results' }
+    $when = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
+    $order = @{ 'Failed'=0; 'Cancelled'=0; 'Unavailable'=0; 'Completed With Warnings'=1; 'Partial collection'=2; 'Not run'=2; 'Skipped'=4; 'Not selected'=5 }
+    $sorted = @($rows | Sort-Object @{ Expression = {
+        if ($order.ContainsKey($_.Status)) { $order[$_.Status] }
+        elseif ($_.Artifact -like '*SigmaAlerts.csv') { 1 } else { 3 }
+    } }, Topic, Computer, Tool, Artifact)
+    $html = @(
+        $marker
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>$heading | Ibis results</title>"
+        @'
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f7;color:#183144;font:15px/1.5 "Segoe UI",sans-serif}
+header{color:white;background:#15344b;border-bottom:5px solid #29ad97}header div,main{max-width:1500px;margin:auto;padding:22px 4%}
+h1{font-size:28px;margin:5px 0}header small{letter-spacing:2px;color:#8fe3ce}header a{color:white;float:right}
+a{color:#006a77;font-weight:600}p{max-width:100ch}nav{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+input,select{border:1px solid #9eb1bd;border-radius:5px;padding:9px;font:inherit;max-width:100%}input{width:320px}
+section{overflow:auto;background:white;border:1px solid #d9e2e7;border-radius:8px;margin-top:15px}
+table{border-collapse:collapse;width:100%;min-width:860px}th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #e3ebef;vertical-align:top}
+th{background:#e5edf1;font-size:13px}td{overflow-wrap:anywhere;max-width:340px}td small{display:block;color:#526671}
+.attention{color:#9e390f;font-weight:600}.ok{color:#126653}.muted{color:#617484}tr:hover{background:#f4faf9}
+</style></head><body>
+'@
+        "<header><div>$(ConvertTo-IbisIndexLink $csvName 'Open CSV')<small>IBIS / PROCESSING RESULTS</small><h1>$heading</h1>$when &middot; $($ModuleResults.Count) modules reported</div></header>"
+        if ($rows.Status -contains 'Partial collection') {
+            '<p class="attention" style="margin:1em auto">Juntei collection incomplete. Only successful task outputs are linked. Review failed tasks and their logs before drawing conclusions.</p>'
+        }
+        '<main><p>Review warnings and IIS alerts against the original evidence. Different tools can describe the same record. Only the full Juntei pass contributes to its sorted timeline.</p>'
+        '<nav><input id="search" type="search" placeholder="Search tools, files or computers" aria-label="Search results"><select id="topic" aria-label="Topic"><option value="">All topics</option>'
+        foreach ($topic in @($rows.Topic | Sort-Object -Unique)) { "<option>$([Net.WebUtility]::HtmlEncode($topic))</option>" }
+        '</select><select id="state" aria-label="Status"><option value="">All statuses</option>'
+        foreach ($status in @($rows.Status | Sort-Object -Unique)) { "<option>$([Net.WebUtility]::HtmlEncode($status))</option>" }
+        "</select><output id=""count"">$($rows.Count) entries</output></nav>"
+        '<section><table><thead><tr><th>Topic</th><th>Tool / computer</th><th>Result</th><th>Status</th><th>Details</th></tr></thead><tbody>'
+        foreach ($row in $sorted) {
+            $style = if ($row.Status -in 'Completed','succeeded') { 'ok' } elseif ($row.Status -in 'Skipped','Not selected') { 'muted' } else { 'attention' }
+            $label = if ($row.Artifact -eq 'Module' -and $row.Result) { $row.Result } else { $row.Artifact }
+            $link = if ($row.Result) { ConvertTo-IbisIndexLink $row.Result $label } else { [Net.WebUtility]::HtmlEncode($label) }
+            '<tr><td>{0}</td><td>{1}<small>{2}</small></td><td>{3}<small>{4}</small></td><td class="{5}">{6}</td><td>{7}</td></tr>' -f
+                [Net.WebUtility]::HtmlEncode($row.Topic), [Net.WebUtility]::HtmlEncode($row.Tool), [Net.WebUtility]::HtmlEncode($row.Computer),
+                $link, [Net.WebUtility]::HtmlEncode($row.Note), $style, [Net.WebUtility]::HtmlEncode($row.Status), (ConvertTo-IbisIndexLink $row.Log 'Log')
+        }
+        @'
+</tbody></table></section></main>
+<script>
+const get = id => document.getElementById(id);
+const items = Array.from(document.querySelectorAll('tbody tr'));
+function filter() {
+  const query = get('search').value.trim().toLowerCase();
+  let visible = 0;
+  for (const row of items) {
+    row.hidden = (get('topic').value && row.cells[0].textContent !== get('topic').value)
+      || (get('state').value && row.cells[3].textContent !== get('state').value)
+      || !row.textContent.toLowerCase().includes(query);
+    if (!row.hidden) visible++;
+  }
+  get('count').textContent = visible + ' of ' + items.length + ' entries';
+}
+for (const id of ['search','topic','state']) get(id).addEventListener('input',filter);
+</script></body></html>
+'@
+    )
+    $token = [guid]::NewGuid().ToString('N')
+    $sorted | ForEach-Object {
+        foreach ($property in $_.PSObject.Properties) {
+            if ($property.Value -match '^\s*[=+@-]') { $property.Value = "'" + $property.Value }
+        }
+        $_
+    } | Export-Csv -LiteralPath "$base-$token.csv.tmp" -Encoding UTF8 -NoTypeInformation
+    $csvStage = "$base-$token.csv.tmp"
+    $htmlStage = "$base-$token.html.tmp"
+    $html | Out-File -LiteralPath $htmlStage -Encoding UTF8
+    if ($replacePair) {
+        $work = Join-Path $root '_Working'
+        if ((Test-Path -LiteralPath $work) -and ((Get-Item -LiteralPath $work -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Cannot archive the index through a redirected working folder.'
+        }
+        $archive = Join-Path $work "Index-$token"
+        [void][IO.Directory]::CreateDirectory($archive)
+        $csvBackup = Join-Path $archive $csvName
+        $csvReplaced = $false
+        try {
+            Set-IbisIndexFile $csvStage "$base.csv" $csvBackup
+            $csvReplaced = $true
+            Set-IbisIndexFile $htmlStage "$base.html" (Join-Path $archive "$name.html")
+        }
+        catch [IO.IOException], [UnauthorizedAccessException] {
+            # Roll the CSV back, retaining the new one as the staging file.
+            if ($csvReplaced) { Set-IbisIndexFile $csvBackup "$base.csv" $csvStage }
+            $warning = 'Windows blocked index replacement. Use the new pair for this run.'
+            $base += '-' + $token.Substring(0,10)
+            $oldLink = ConvertTo-IbisIndexLink $csvName 'Open CSV'
+            $newLink = ConvertTo-IbisIndexLink ([IO.Path]::GetFileName("$base.csv")) 'Open CSV'
+            $html.Replace($oldLink, $newLink) | Out-File -LiteralPath $htmlStage -Encoding UTF8
+            $replacePair = $false
+        }
+    }
+    if (-not $replacePair) {
+        [IO.File]::Move($csvStage, "$base.csv")
+        [IO.File]::Move($htmlStage, "$base.html")
+    }
+    [pscustomobject]@{ HtmlPath = "$base.html"; CsvPath = "$base.csv"; Warning = $warning }
+}
+
+function Test-IbisJunteiCollectionSource {
+    param([string]$SourceRoot)
+
+    # Match auto-parse's discovery depth. Do not follow junctions into other trees.
+    if (-not (Test-Path -LiteralPath $SourceRoot -PathType Container)) { return $false }
+    $queue = [Collections.Generic.Queue[object]]::new()
+    $queue.Enqueue(@{ Path = $SourceRoot; Depth = 0 })
+    while ($queue.Count) {
+        if (Test-IbisProcessCancellationRequested) { return $false }
+        $item = $queue.Dequeue()
+        if ((Split-Path -Path $item.Path -Leaf) -eq 'Windows') {
+            foreach ($name in 'System32','Prefetch','AppCompat') {
+                if (Test-Path -LiteralPath ([IO.Path]::Combine($item.Path, $name)) -PathType Container) { return $true }
+            }
+        }
+        if ($item.Depth -ge 10) { continue }
+        foreach ($child in Get-ChildItem -LiteralPath $item.Path -Directory -Force -ErrorAction SilentlyContinue) {
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $queue.Enqueue(@{ Path = $child.FullName; Depth = $item.Depth + 1 })
+        }
+    }
+    $false
+}
+
+function Assert-IbisJunteiOutput {
+    param([string]$SourceRoot, [string]$OutputDirectory, [string]$PublishedDirectory)
+
+    if ((Test-IbisPathInsideRoot -Path $OutputDirectory -RootPath $SourceRoot) -or (Test-IbisPathInsideRoot -Path $SourceRoot -RootPath $OutputDirectory)) {
+        throw 'Juntei output and source paths overlap.'
+    }
+    foreach ($path in @($PublishedDirectory, (Join-Path $OutputDirectory '_Working'))) {
+        $ancestor = [IO.DirectoryInfo]::new($path)
+        while ($ancestor) {
+            if ($ancestor.Exists -and ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Juntei will not write through a redirected folder at $($ancestor.FullName)."
+            }
+            $ancestor = $ancestor.Parent
+        }
+    }
+}
+
+function Resolve-IbisJunteiResultPath {
+    param([string]$Root, [string]$RelativePath)
+
+    if (-not $RelativePath -or $RelativePath -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))') {
+        throw "Invalid Juntei result path '$RelativePath'."
+    }
+    $path = [IO.Path]::GetFullPath([IO.Path]::Combine($Root, $RelativePath))
+    if (-not (Test-IbisPathInsideRoot -RootPath $Root -Path $path)) { throw "Result outside Parsed at $path." }
+    $entry = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if ($entry.PSIsContainer) { throw "Expected a file at $path." }
+    while ($entry) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Redirected Juntei result at $path." }
+        if ($entry.FullName -eq $Root) { break }
+        if ($entry -is [IO.FileInfo]) { $entry = $entry.Directory } else { $entry = $entry.Parent }
+    }
+    $path.Substring($Root.Length + 1)
+}
+
+function Get-IbisJunteiIisWarning {
+    param([string]$Text)
+
+    if ($Text -match '(?im)^\s*Malformed rows skipped:\s*([1-9][\d,]*)\s*$') {
+        "Malformed rows skipped: $($Matches[1]). IIS coverage is partial."
+    }
+}
+
+function Read-IbisJunteiManifest {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Directory, [bool]$Sigma = $true)
+
+    $ErrorActionPreference = 'Stop'
+    $root = (Get-Item -LiteralPath $Directory).FullName.TrimEnd('\')
+    $json = Resolve-IbisJunteiResultPath $root 'manifest.json'
+    $csv = Resolve-IbisJunteiResultPath $root 'manifest.csv'
+    $manifest = Get-Content -LiteralPath (Join-Path $root $json) -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($manifest.ManifestVersion -ne 2 -or $manifest.OutputType -ne 'csv' -or -not $manifest.Hosts -or -not $manifest.Tasks) {
+        throw 'Expected a version 2 Juntei CSV manifest with hosts and tasks.'
+    }
+    $rows = @(Import-Csv -LiteralPath (Join-Path $root $csv) -Encoding UTF8)
+    if ($rows.Count -ne $manifest.Tasks.Count) { throw 'Juntei task count differs between manifests.' }
+    $hostsById = @{}
+    $directories = @{}
+    foreach ($computer in $manifest.Hosts) {
+        if (-not $computer.Comp -or $hostsById.ContainsKey($computer.Comp)) { throw 'Missing or duplicate Juntei computer identity.' }
+        # Comp can contain percent escapes while OutputDirectory uses underscores.
+        $folder = $computer.OutputDirectory
+        if (-not $folder -or $folder -match '[\\/:]|^\.\.?$' -or $directories.ContainsKey($folder)) { throw 'Invalid or duplicate Juntei computer folder.' }
+        $directories[$folder] = $true
+        $hostsById[$computer.Comp] = $computer
+    }
+    $tasks = @(foreach ($task in $manifest.Tasks) {
+        $row = @($rows | Where-Object { $_.Comp -eq $task.Comp -and $_.Artifact -eq $task.Artifact -and $_.Purpose -eq $task.Purpose })
+        if (-not $hostsById.ContainsKey($task.Comp) -or $row.Count -ne 1 -or $row[0].Status -ne $task.Status -or $task.Status -notin 'succeeded','skipped','failed') {
+            throw "Invalid or inconsistent task for $($task.Comp) / $($task.Artifact)."
+        }
+        $files = @()
+        if ($task.Status -eq 'succeeded') {
+            if ($task.ExitCode -ne 0) { throw "Unexpected exit status for $($task.Artifact)." }
+            $paths = if ($task.OutputFiles.Count) { $task.OutputFiles } else { $task.Output }
+            if (-not $paths) { throw "Missing output for $($task.Artifact)." }
+            foreach ($path in $paths) {
+                $file = Resolve-IbisJunteiResultPath $root $path
+                if ($file.Split('\')[0] -ne $hostsById[$task.Comp].OutputDirectory) { throw "Wrong computer for $file." }
+                $files += $file
+            }
+            if ($task.Artifact -eq 'iis' -and $Sigma -and $task.Command -notcontains '--sigma') {
+                throw 'Juntei did not run the requested IIS Sigma scan.'
+            }
+        }
+        $log = if ($task.Log) { Resolve-IbisJunteiResultPath $root $task.Log }
+        if ($log -and $log.Split('\')[0] -ne $hostsById[$task.Comp].OutputDirectory) { throw "Wrong computer for $log." }
+        $iisWarning = $null
+        if ($task.Artifact -eq 'iis' -and $task.Status -eq 'succeeded' -and $log) {
+            $messages = Get-Content -LiteralPath (Join-Path $root $log) -TotalCount 100 -Encoding UTF8
+            $iisWarning = Get-IbisJunteiIisWarning -Text ($messages -join [Environment]::NewLine)
+        }
+        # Keep free-form diagnostic text out of navigation. It can include evidence.
+        $failureReason = $null
+        if ($task.Status -eq 'failed') {
+            $failureReason = if ($log) { 'Parser failed. Review its log.' } else { 'Parser failed. Review the collection summary.' }
+            if ($task.Artifact -eq 'windows-search' -and $log) {
+                $tail = Get-Content -LiteralPath (Join-Path $root $log) -Encoding UTF8 -Tail 40
+                $unsupported = [regex]::Match(($tail -join [Environment]::NewLine), '(?im)^Unsupported newer format \(SQLite,[^)]*\):\s*([1-9]\d*)\s*$')
+                if ($unsupported.Success) {
+                    $failureReason = "Juntei could not read $($unsupported.Groups[1].Value) Windows Search database(s) in the newer SQLite format."
+                }
+            }
+        }
+        [pscustomobject]@{
+            Comp = $task.Comp; Artifact = $task.Artifact; Category = $task.Category; FailureReason = $failureReason
+            Status = $task.Status; Files = $files; Log = $log; Error = $task.Error; IisWarning = $iisWarning
+            Command = if ($task.Artifact -eq 'persistence-hunter') { $task.Command }
+        }
+    })
+    [pscustomobject]@{
+        Version = $manifest.JunteiVersion
+        Computers = @($manifest.Hosts | Select-Object Comp, Hostname, HostnameSource, EvidenceRoot, OutputDirectory)
+        Tasks = $tasks
+        Succeeded = @($tasks | Where-Object Status -eq 'succeeded').Count
+        Skipped = @($tasks | Where-Object Status -eq 'skipped').Count
+        Failed = @($tasks | Where-Object Status -eq 'failed').Count
+    }
+}
+
+function Write-IbisJunteiCollectionIndex {
+    param($Summary, [string]$Path)
+
+    $report = $Summary.Report
+    $html = @(
+        '<!doctype html><html lang="en"><meta charset="utf-8"><title>Juntei collection</title>'
+        '<style>body{font:16px Segoe UI,sans-serif;margin:3%;color:#163449}th,td{padding:.5em;text-align:left;border-bottom:1px solid #ccd}a{color:#065b87}</style>'
+        if ($Summary.Partial) {
+            '<h1 style="color:#9e390f">Partial Juntei collection</h1>'
+            '<p>Some tasks failed. Only successful tables and diagnostic logs are linked. These results were withheld from timeline generation and IIS reuse.</p>'
+        }
+        else { '<h1>Juntei collection</h1>' }
+        "<p>$($report.Succeeded) succeeded, $($report.Skipped) skipped, $($report.Failed) failed. IIS Sigma requested: $($Summary.Sigma). Times in UTC.</p>"
+        '<p>Check skipped tasks and parser logs before drawing conclusions. IIS matches may be probes. Review SourceFile and SourceLine against the original request.</p>'
+        foreach ($warning in $Summary.Warnings) { "<p>$([Net.WebUtility]::HtmlEncode($warning))</p>" }
+        foreach ($computer in $report.Computers) {
+            "<h2>$([Net.WebUtility]::HtmlEncode($computer.Comp))</h2>"
+            "<p>$([Net.WebUtility]::HtmlEncode("$($computer.Hostname) ($($computer.HostnameSource)) - $($computer.EvidenceRoot)"))</p>"
+            '<table><tr><th>Category</th><th>Task</th><th>Status</th><th>Tables and logs</th></tr>'
+            foreach ($task in $report.Tasks | Where-Object Comp -eq $computer.Comp | Sort-Object Category,Artifact) {
+                $state = if ($task.FailureReason) { $task.FailureReason } elseif ($task.IisWarning) { $task.IisWarning } else { $task.Status }
+                '<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>' -f [Net.WebUtility]::HtmlEncode($task.Category), [Net.WebUtility]::HtmlEncode($task.Artifact), [Net.WebUtility]::HtmlEncode($state)
+                foreach ($file in @($task.Files) + @($task.Log)) {
+                    if (-not $file -or $file -notmatch '\.(csv|txt)$') { continue }
+                    $href = ($file.Split('\') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+                    '<a href="{0}">{1}</a><br>' -f $href, [Net.WebUtility]::HtmlEncode($file.Substring($computer.OutputDirectory.Length + 1))
+                }
+                '</td></tr>'
+            }
+            '</table>'
+        }
+        '</html>'
+    )
+    $html | Out-File -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop
+}
+
+function Publish-IbisJunteiDirectory {
+    param([string]$Stage, [string]$Destination)
+
+    # Windows can briefly keep a handle open after the final parser exits.
+    # Retry only the move, never the parse or an existing destination.
+    for ($attempt = 0; ; $attempt++) {
+        if (Test-IbisProcessCancellationRequested) { throw 'Cancelled before publishing Juntei results.' }
+        try {
+            [IO.Directory]::Move($Stage, $Destination)
+            return
+        }
+        catch [UnauthorizedAccessException], [IO.IOException] {
+            if ($attempt -ge 4 -or (Test-Path -LiteralPath $Destination) -or -not (Test-Path -LiteralPath $Stage)) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
+function Invoke-IbisJunteiCollection {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$ToolsRoot,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$ToolDefinitions,
+        [Parameter(Mandatory = $true)][string]$SourceRoot,
+        [Parameter(Mandatory = $true)][string]$OutputRoot,
+        [string]$Hostname = '',
+        [bool]$Sigma = $true,
+        [string]$ProgressPath,
+        [int]$ProgressIndex = 0,
+        [int]$ProgressTotal = 0
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $safeHost = ConvertTo-IbisSafeFileName -Value $Hostname -DefaultValue ''
+    $hostRoot = Get-IbisHostOutputRoot -OutputRoot $OutputRoot -Hostname $safeHost
+    $output = Join-Path $hostRoot 'Juntei'
+    $parsed = Join-Path $output 'Parsed'
+    $result = [pscustomobject]@{
+        ModuleId = 'juntei'; Status = 'Skipped'; SourceDirectory = $SourceRoot; HostOutputRoot = $hostRoot
+        OutputDirectory = $output; OutputPath = $null; JsonPath = $null; Message = ''; Sigma = $Sigma
+        Requests = $null; SHA256 = $null; Version = $null; CollectionId = $null
+        Partial = $false
+    }
+    if (-not (Test-IbisJunteiCollectionSource $SourceRoot)) {
+        $result.Message = 'No supported Windows directory within depth 10. For a web log export select Juntei (IIS access logs).'
+        if (Test-IbisProcessCancellationRequested) { $result.Status = 'Cancelled'; $result.Message = 'Cancelled during discovery.' }
+        return $result
+    }
+    Assert-IbisJunteiOutput $SourceRoot $output $parsed
+    $id = [guid]::NewGuid().ToString('N')
+    $work = Join-Path $output "_Working\$id"
+    [void][IO.Directory]::CreateDirectory($work)
+    $stage = Join-Path $work 'Parsed'
+    $result.JsonPath = Join-Path $work (New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'Juntei-Collection.json')
+    $summary = [pscustomobject]@{
+        ModuleId = 'juntei'; Created = (Get-Date).ToString('o'); SourceRoot = $SourceRoot
+        HostLabel = $safeHost; OutputDirectory = $output; StagingPath = $stage; PreviousParsed = $null
+        Partial = $false; PartialIndex = $null
+        ToolPath = $null; SHA256 = $null; Sigma = $Sigma; CommandLine = $null; ExitCode = $null
+        Diagnostics = @(); Warnings = @(); Report = $null; Status = 'Failed'; Message = ''
+    }
+    $progress = @{ ProgressPath = $ProgressPath; ToolId = 'juntei'; ToolName = 'Juntei (full collection)'; Index = $ProgressIndex; Total = $ProgressTotal }
+    $processResult = $null
+    try {
+        if (Test-Path -LiteralPath $parsed) {
+            if (-not (Test-Path -LiteralPath (Join-Path $parsed '.ibis-juntei') -PathType Leaf)) {
+                throw "Unmanaged directory at $parsed. Select another output folder."
+            }
+        }
+        $tool = Get-IbisToolDefinitionById -ToolDefinitions $ToolDefinitions -Id 'juntei'
+        if (-not $tool) { throw 'Juntei is not configured. Check tools\juntei.json.' }
+        $summary.ToolPath = Get-IbisToolExpectedPath -ToolsRoot $ToolsRoot -ToolDefinition $tool
+        if (-not (Test-Path -LiteralPath $summary.ToolPath -PathType Leaf)) {
+            throw "Juntei missing at $($summary.ToolPath). Use Download Missing Tools on Setup tools."
+        }
+        $summary.SHA256 = (Get-FileHash -LiteralPath $summary.ToolPath -Algorithm SHA256).Hash
+        $result.SHA256 = $summary.SHA256
+        # Move earlier results only once the tool is known to be present, so a
+        # missing tool leaves the last good Parsed folder where the analyst expects it.
+        if (Test-Path -LiteralPath $parsed) {
+            $summary.PreviousParsed = Move-IbisExistingDirectoryToBackup -DirectoryPath $parsed -BackupRoot $work
+            Write-IbisProgressEvent @progress -Stage 'Backup' -Message "Moved $parsed to $($summary.PreviousParsed)"
+        }
+        $arguments = @('auto-parse','-d',$SourceRoot,'-o',$stage,'-K')
+        if ($Sigma) { $arguments += '--sigma' }
+        $summary.CommandLine = ConvertTo-IbisCommandLine -CommandSpec ([pscustomobject]@{ FilePath = $summary.ToolPath; ArgumentList = $arguments })
+        Write-IbisProgressEvent @progress -Stage 'Parsing' -Message "Reading $SourceRoot with Juntei. IIS Sigma enabled=$Sigma."
+        $processResult = Invoke-IbisProcessCapture -FilePath $summary.ToolPath -ArgumentList $arguments -WorkingDirectory $work
+        $summary.ExitCode = $processResult.ExitCode
+        if ($processResult.Cancelled -or (Test-IbisProcessCancellationRequested)) {
+            $result.Status = 'Cancelled'
+            throw 'Juntei cancelled. Partial output remains under _Working.'
+        }
+        if ($processResult.ExitCode -ne 0 -and $processResult.ExitCode -ne 1) {
+            throw "Juntei ended with $(Format-IbisProcessExitCode $processResult.ExitCode). See _Working."
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $stage 'manifest.json'))) {
+            throw "Juntei ended with $(Format-IbisProcessExitCode $processResult.ExitCode) without a manifest. Check the installed version and saved diagnostics."
+        }
+        $report = Read-IbisJunteiManifest -Directory $stage -Sigma $Sigma
+        $summary.Report = $report
+        $result.Version = $report.Version
+        $counts = "$($report.Computers.Count) computer(s), $($report.Succeeded) succeeded, $($report.Skipped) skipped, $($report.Failed) failed."
+        foreach ($task in $report.Tasks) {
+            if ($task.IisWarning) { $summary.Warnings += "$($task.Comp) - $($task.IisWarning)" }
+        }
+        if ($report.Computers.Count -gt 1) { $summary.Warnings += 'Multiple computers found. Review each separately before comparing with other Ibis results.' }
+        elseif ($safeHost -and $report.Computers[0].Hostname -ne $safeHost) {
+            $summary.Warnings += "Discovered computer $($report.Computers[0].Comp) differs from Ibis label $safeHost."
+        }
+        if ($processResult.ExitCode -ne 0 -or $report.Failed) {
+            $names = @($report.Tasks | Where-Object Status -eq 'failed' | ForEach-Object { "$($_.Comp)/$($_.Artifact) - $($_.FailureReason)" })
+            if ($report.Failed -gt 0 -and $report.Succeeded -gt 0) {
+                if (Test-IbisProcessCancellationRequested) { throw 'Cancelled before indexing partial results.' }
+                $summary.Partial = $true
+                $index = Join-Path $stage (New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'Juntei-Partial.html')
+                try {
+                    Write-IbisJunteiCollectionIndex -Summary $summary -Path $index
+                    $summary.PartialIndex = $index
+                    $result.OutputPath = $index
+                    $result.Partial = $true
+                }
+                catch { $summary.Warnings += "Could not write the partial index. $($_.Exception.Message)" }
+            }
+            throw "Juntei $(Format-IbisProcessExitCode $processResult.ExitCode). $counts $($names -join ' ') Partial results remain under _Working."
+        }
+        if (-not $report.Succeeded) {
+            $result.Message = "$counts No supported artefacts were parsed."
+        }
+        else {
+            if ($processResult.StandardError) {
+                $stderr = Join-Path $work 'Juntei-stderr.txt'
+                $processResult.StandardError | Out-File -LiteralPath $stderr -Encoding UTF8
+                $summary.Diagnostics += $stderr
+                $summary.Warnings += 'Review saved Juntei stderr.'
+            }
+            $index = New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix "Juntei-$($id.Substring(0,12)).html"
+            Write-IbisJunteiCollectionIndex -Summary $summary -Path (Join-Path $stage $index)
+            $id | Out-File -LiteralPath (Join-Path $stage '.ibis-juntei') -Encoding ASCII
+            if (Test-IbisProcessCancellationRequested) { $result.Status = 'Cancelled'; throw 'Cancelled before publishing results.' }
+            Publish-IbisJunteiDirectory -Stage $stage -Destination $parsed
+            $result.CollectionId = $id
+            $result.OutputPath = Join-Path $parsed $index
+            $result.Status = if ($summary.Warnings.Count) { 'Completed With Warnings' } else { 'Completed' }
+            $result.Message = "$counts $($summary.Warnings -join ' ')".Trim()
+            if ($result.Status -eq 'Completed') {
+                $iis = @($report.Tasks | Where-Object { $_.Artifact -eq 'iis' -and $_.Status -eq 'succeeded' })
+                if ($iis.Count -eq 1 -and (-not $Sigma -or $iis[0].Files -match '\\IIS-SigmaAlerts\.csv$')) {
+                    $requests = @($iis[0].Files -match '\\IIS-Requests\.csv$')
+                    if ($requests.Count -eq 1) { $result.Requests = Join-Path $parsed $requests[0] }
+                }
+            }
+        }
+    }
+    catch {
+        $result.Status = if ($result.Status -eq 'Cancelled' -or (Test-IbisProcessCancellationRequested)) { 'Cancelled' } else { 'Failed' }
+        $result.Message = $_.Exception.Message
+        $summary.Diagnostics = @(Save-IbisToolOutputForFailure -WorkingDirectory $work -BaseFileName 'Juntei' -ProcessResult $processResult)
+    }
+    $summary.Status = $result.Status
+    $summary.Message = $result.Message
+    $summary | ConvertTo-Json -Depth 9 | Out-File -LiteralPath $result.JsonPath -Encoding UTF8
+    $result
+}
+
+function Get-IbisPersistenceToolOutputDirectory {
+    param([string]$OutputRoot, [string]$Hostname, [string]$ToolFolder)
+    Join-Path (Join-Path (Get-IbisHostOutputRoot -OutputRoot $OutputRoot -Hostname $Hostname) 'Persistence') $ToolFolder
+}
+
+function Get-IbisPersistenceReuse {
+    param($Collection, $SourceRoot, $HostRoot, $Hash)
+    if ($Collection.ModuleId -ne 'juntei' -or $Collection.CollectionId -notmatch '^[a-f0-9]{32}$' -or $Collection.Status -ne 'Completed' -or
+        $Collection.SourceDirectory -ne $SourceRoot -or $Collection.SHA256 -ne $Hash -or
+        $Collection.OutputDirectory -ne (Join-Path $HostRoot 'Juntei')) { return }
+    $parsed = Join-Path $Collection.OutputDirectory 'Parsed'
+    $marker = Get-Content -LiteralPath (Join-Path $parsed '.ibis-juntei') -Raw
+    if ($marker.Trim() -ne $Collection.CollectionId) { return }
+    $report = Read-IbisJunteiManifest -Directory $parsed -Sigma $Collection.Sigma
+    $hunts = @($report.Tasks | Where-Object Artifact -eq 'persistence-hunter')
+    if ($report.Failed -or $hunts.Count -ne $report.Computers.Count) { return }
+    $tables = foreach ($hunt in $hunts) {
+        $cmd = @($hunt.Command)
+        if ($hunt.Status -ne 'succeeded' -or $hunt.Files.Count -ne 1 -or
+            $hunt.Files[0] -notmatch '\\PersistenceHunter\.csv$' -or
+            ($cmd -join ' ') -notmatch ' --min-severity info( |$)' -or
+            ($cmd -match '^--(profile|no-timeline|no-logs|check|technique)(=|$)')) { return }
+        Join-Path $parsed $hunt.Files[0]
+    }
+    $tables
+}
+
+function Write-IbisPersistenceReport {
+    param($Summary, [string]$Path, [string]$Csv, [string]$Coverage)
+    $writer = [IO.StreamWriter]::new($Path, $false, [Text.UTF8Encoding]::new($false))
+    try {
+        $writer.WriteLine(@'
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Ibis | Persistence Hunter</title>
+<style>
+body{font:15px/1.5 "Segoe UI",sans-serif;color:#192e43;background:#f4f7fa;margin:2rem}
+h1{margin-bottom:0}a{color:#135b91;margin-right:1em}select,input{padding:6px;margin:4px;font:inherit}
+table{width:100%;background:white;border-collapse:collapse}td,th{text-align:left;padding:9px;vertical-align:top;border-bottom:1px solid #dbe2ea}
+th{background:#183653;color:white;position:sticky;top:0}td:last-child{overflow-wrap:anywhere;max-width:48vw}
+summary{cursor:pointer;color:#125487}pre{white-space:pre-wrap;font:inherit}b{color:#864000}
+tr[data-level=HIGH] td:first-child{color:#ac172e;font-weight:bold}tr[data-level=MEDIUM] td:first-child{color:#904500;font-weight:bold}
+</style><h1>Juntei Persistence Hunter</h1>
+'@)
+        $writer.WriteLine([Net.WebUtility]::HtmlEncode($Summary.Message))
+        $writer.WriteLine('<p>These are leads. Missing files may reflect collection gaps. Expand a path for evidence and timestamps.</p>')
+        $writer.WriteLine((ConvertTo-IbisIndexLink ([IO.Path]::GetFileName($Csv)) 'Findings CSV'))
+        if ($Coverage) { $writer.WriteLine((ConvertTo-IbisIndexLink ([IO.Path]::GetFileName($Coverage)) 'Check coverage CSV')) }
+        $writer.WriteLine(@'
+<p id="counts"></p><input id="query" placeholder="Search all fields" aria-label="Search all fields">
+<select id="level" aria-label="Severity"><option value="">All severities</option></select>
+<select id="mitre" aria-label="ATT&amp;CK technique"><option value="">All techniques</option></select>
+<select id="file" aria-label="File status"><option value="">All files</option><option value="unsigned">Unsigned</option><option value="missing">Missing or unresolved</option></select>
+<span id="shown"></span><table><thead><tr><th>Severity<th>Computer<th>ATT&amp;CK<th>Check<th>Path and details</tr></thead><tbody>
+'@)
+        $levels = @('INFO','LOW','MEDIUM','HIGH')
+        Import-Csv -LiteralPath $Csv -Encoding UTF8 | ForEach-Object {
+            if ($levels -notcontains $_.Severity -or -not $_.CheckID -or -not $_.Comp) { throw 'Invalid Persistence Hunter record.' }
+            if (($Summary.CandidateCount % 200) -eq 0 -and (Test-IbisProcessCancellationRequested)) { throw 'Hunt cancelled.' }
+            $Summary.CandidateCount++
+            $flags = ''
+            if ($_.SignerStatus -in 'unsigned','not_signed','NotSigned') { $flags += 'unsigned ' }
+            if ($_.Exists -in 'false','no','0' -or ($_.Exists -notin 'true','yes','1' -and $_.ResolutionStatus -notin 'resolved','found','exists')) { $flags += 'missing' }
+            $writer.Write('<tr data-level="' + $_.Severity.ToUpperInvariant() + '" data-file="' + $flags + '">')
+            foreach ($field in 'Severity','Comp','MitreID','CheckID') {
+                $writer.Write('<td>' + [Net.WebUtility]::HtmlEncode($_.$field) + '</td>')
+            }
+            $writer.Write('<td><details><summary>' + [Net.WebUtility]::HtmlEncode(("$($_.Path) $($_.Value)").Trim()) + '</summary><pre>')
+            foreach ($p in $_.PSObject.Properties) {
+                if ($p.Value) { $writer.WriteLine([Net.WebUtility]::HtmlEncode("$($p.Name) = $($p.Value)")) }
+            }
+            $writer.WriteLine('</pre></details></td></tr>')
+        }
+        $writer.WriteLine(@'
+</tbody></table><script>
+const el=id=>document.getElementById(id), rows=Array.from(document.querySelectorAll('tbody tr'));
+const counts=new Map(), techniques=new Set();
+for(const row of rows){
+ const level=row.dataset.level;
+ counts.set(level,(counts.get(level)||0)+1);
+ techniques.add(row.cells[2].textContent);
+}
+for(const level of ['HIGH','MEDIUM','LOW','INFO']) el('level').add(new Option(level,level));
+el('counts').textContent=['HIGH','MEDIUM','LOW','INFO'].map(k=>k+' '+(counts.get(k)||0)).join('  |  ');
+for(const id of [...techniques].sort()) if(id) el('mitre').add(new Option(id,id));
+function filter(){
+ const q=el('query').value.toLowerCase(), level=el('level').value, id=el('mitre').value;
+ let n=0;
+ for(const r of rows){
+  r.hidden=!!((level&&level!==r.dataset.level)||(id&&id!==r.cells[2].textContent)||!r.dataset.file.includes(el('file').value)||(q&&!r.textContent.toLowerCase().includes(q)));
+  if(!r.hidden)n++;
+ }
+ el('shown').textContent=n+' of '+rows.length;
+}
+document.addEventListener('input',filter); document.addEventListener('change',filter); filter();
+</script></html>
+'@)
+    } finally { $writer.Dispose() }
+}
+
+function Invoke-IbisJunteiPersistence {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)][string]$ToolsRoot,
+        [Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$ToolDefinitions,
+        [Parameter(Mandatory=$true)][string]$SourceRoot,
+        [Parameter(Mandatory=$true)][string]$OutputRoot,
+        [string]$Hostname = '', $CollectionResult,
+        [ValidateSet('info','low','medium','high')][string]$Severity = 'medium',
+        [string]$ProfilePath, [bool]$Correlation = $true, [bool]$Coverage = $true,
+        [string]$ProgressPath, [int]$ProgressIndex, [int]$ProgressTotal
+    )
+    $ErrorActionPreference = 'Stop'
+    $safeHost = ConvertTo-IbisSafeFileName -Value $Hostname -DefaultValue ''
+    $hostRoot = Get-IbisHostOutputRoot -OutputRoot $OutputRoot -Hostname $safeHost
+    $output = Get-IbisPersistenceToolOutputDirectory $OutputRoot $safeHost 'Juntei'
+    $parent = Split-Path -Parent $output
+    $result = [pscustomobject]@{
+        ModuleId='juntei-persistence'; HostOutputRoot=$hostRoot; OutputDirectory=$output
+        OutputPath=$null; JsonPath=$null; Status='Skipped'; Message='No Windows evidence found.'
+    }
+    if (-not (Test-IbisJunteiCollectionSource $SourceRoot)) { return $result }
+    Assert-IbisJunteiOutput $SourceRoot $parent $output
+    $work = Join-Path $parent ('_Working\' + [guid]::NewGuid().ToString('N'))
+    $stage = Join-Path $work 'Report'
+    [void][IO.Directory]::CreateDirectory($stage)
+    $base = New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'PersistenceHunter'
+    $result.JsonPath = Join-Path $work "$base.json"
+    $csv = Join-Path $stage "$base.csv"
+    $html = Join-Path $stage "$base.html"
+    $checks = if ($Coverage) { Join-Path $stage "$base-Coverage.csv" }
+    $progress = @{ProgressPath=$ProgressPath; ToolId='juntei-persistence'; ToolName='Juntei Persistence Hunter'; Index=$ProgressIndex; Total=$ProgressTotal}
+    $summary = [ordered]@{
+        ModuleId=$result.ModuleId; SourceRoot=$SourceRoot; OutputDirectory=$output; Created=(Get-Date).ToString('o')
+        Severity=$Severity; Profile=$ProfilePath; Correlation=$Correlation; Coverage=$Coverage
+        CandidateCount=0; Reused=@(); Warnings=@(); Diagnostics=@()
+    }
+    $processResult = $null
+    try {
+        if ((Test-Path -LiteralPath $output) -and -not (Test-Path -LiteralPath (Join-Path $output '.ibis-hunt') -PathType Leaf)) {
+            throw "Unmanaged directory at $output. Select another output folder."
+        }
+        $tool = Get-IbisToolDefinitionById -ToolDefinitions $ToolDefinitions -Id 'juntei'
+        if (-not $tool) { throw 'Juntei is not configured.' }
+        $exe = Get-IbisToolExpectedPath -ToolsRoot $ToolsRoot -ToolDefinition $tool
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Juntei missing at $exe. Use Download Missing Tools on Setup tools." }
+        $summary.SHA256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        if (-not $Coverage -and $Correlation -and -not $ProfilePath -and $CollectionResult) {
+            try { $summary.Reused = @(Get-IbisPersistenceReuse $CollectionResult $SourceRoot $hostRoot $summary.SHA256) }
+            catch { $summary.Warnings += "Collection unavailable for reuse. $($_.Exception.Message)" }
+        }
+        $coverageText = 'Per-check coverage CSV disabled.'
+        if ($summary.Reused.Count) {
+            Write-IbisProgressEvent @progress -Stage 'Reuse' -Message "Filtering current collection tables for $Severity and above into $csv"
+            $rank = @{info=0; low=1; medium=2; high=3}
+            foreach ($table in $summary.Reused) {
+                $header = Get-Content -LiteralPath $table -Encoding UTF8 -TotalCount 1
+                if (-not (Test-Path -LiteralPath $csv)) { Set-Content -LiteralPath $csv -Value $header -Encoding UTF8 }
+                Import-Csv -LiteralPath $table -Encoding UTF8 | Where-Object {
+                    if (-not $rank.ContainsKey($_.Severity)) { throw 'Unrecognised persistence severity.' }
+                    $rank[$_.Severity] -ge $rank[$Severity]
+                } | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8 -Append
+            }
+            $coverageText = 'Reused current collection. Source paths are relative to each collected host. See collection parser logs for coverage.'
+        }
+        else {
+            $arguments = @('persistence-hunter','-d',$SourceRoot,'-o',$csv,'-t','csv','--min-severity',$Severity.ToLowerInvariant(),'-K','-q')
+            if ($Coverage) { $arguments += @('--coverage',$checks) }
+            if (-not $Correlation) { $arguments += '--no-timeline' }
+            if ($ProfilePath) {
+                if ($ProfilePath -notmatch '\.ya?ml$' -or -not (Test-Path -LiteralPath $ProfilePath -PathType Leaf)) { throw 'Select an existing YAML profile.' }
+                $profile = (Get-Item -LiteralPath $ProfilePath -Force).FullName
+                $summary.ProfileSHA256 = (Get-FileHash -LiteralPath $profile -Algorithm SHA256).Hash
+                $arguments += @('--profile',$profile)
+            }
+            $summary.CommandLine = ConvertTo-IbisCommandLine -CommandSpec ([pscustomobject]@{FilePath=$exe; ArgumentList=$arguments})
+            Write-IbisProgressEvent @progress -Stage 'Parsing' -Message $summary.CommandLine
+            $processResult = Invoke-IbisProcessCapture -FilePath $exe -ArgumentList $arguments -WorkingDirectory $work
+            $summary.ExitCode = $processResult.ExitCode
+            if ($processResult.Cancelled -or (Test-IbisProcessCancellationRequested)) { throw 'Persistence hunt cancelled.' }
+            if ($processResult.ExitCode -ne 0) { throw "Persistence Hunter ended with $(Format-IbisProcessExitCode $processResult.ExitCode). See _Working." }
+            $summary.Diagnostics = @(Save-IbisToolOutputForFailure -WorkingDirectory $work -BaseFileName $base -ProcessResult $processResult)
+            if ($Coverage) {
+                $rows = @(Import-Csv -LiteralPath $checks -Encoding UTF8)
+                if (-not $rows.Count -or @($rows | Where-Object { -not $_.CheckID -or -not $_.Status -or -not $_.Comp }).Count) {
+                    throw 'Missing or invalid Persistence Hunter coverage.'
+                }
+                $summary.Checks = @($rows | Group-Object Status | Select-Object Name,Count)
+                $coverageText = 'Check coverage across hosts: ' + (($summary.Checks | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', ') + '.'
+                if ($rows.Status -ne 'complete') { $summary.Warnings += 'Coverage is incomplete. Review the coverage CSV.' }
+            }
+        }
+        $header = Get-Content -LiteralPath $csv -TotalCount 1 -Encoding UTF8
+        if ($header -notmatch '^Comp,CheckID,' -or $header -notmatch ',Severity,') { throw 'Missing or invalid Persistence Hunter findings header.' }
+        $summary.Message = "Minimum severity $Severity. $coverageText $($summary.Warnings -join ' ')".Trim()
+        Write-IbisPersistenceReport -Summary $summary -Path $html -Csv $csv -Coverage $checks
+        Set-Content -LiteralPath (Join-Path $stage '.ibis-hunt') -Value 'Ibis Persistence Hunter' -Encoding ASCII
+        if (Test-IbisProcessCancellationRequested) { throw 'Persistence hunt cancelled.' }
+        if (Test-Path -LiteralPath $output) {
+            $summary.Backup = Move-IbisExistingDirectoryToBackup -DirectoryPath $output -BackupRoot $work
+            Write-IbisProgressEvent @progress -Stage 'Backup' -Message "Moved $output to $($summary.Backup)"
+        }
+        Publish-IbisJunteiDirectory -Stage $stage -Destination $output
+        $result.OutputPath = Join-Path $output "$base.html"
+        $result.Status = if ($summary.Warnings.Count) { 'Completed With Warnings' } else { 'Completed' }
+        $result.Message = "Candidates: $($summary.CandidateCount). $($summary.Message)"
+    }
+    catch {
+        $result.Status = if ($processResult.Cancelled -or (Test-IbisProcessCancellationRequested)) { 'Cancelled' } else { 'Failed' }
+        $result.Message = $_.Exception.Message
+        if (-not $summary.Diagnostics.Count) { $summary.Diagnostics = @(Save-IbisToolOutputForFailure -WorkingDirectory $work -BaseFileName $base -ProcessResult $processResult) }
+    }
+    $summary.Status = $result.Status
+    $summary.Message = $result.Message
+    $summary | ConvertTo-Json -Depth 6 | Out-File -LiteralPath $result.JsonPath -Encoding UTF8
+    $result
+}
+
+function Assert-IbisJunteiTimeline {
+    param([string]$Path)
+
+    # Read through the trailer before publishing. Some .NET versions tolerate
+    # truncated gzip streams, so check the uncompressed size as well.
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        if ($stream.Length -lt 18) { throw 'Incomplete gzip timeline.' }
+        [void]$stream.Seek(-4, [IO.SeekOrigin]::End)
+        $trailer = New-Object byte[] 4
+        [void]$stream.Read($trailer, 0, 4)
+        $stream.Position = 0
+        $gzip = [IO.Compression.GZipStream]::new($stream, [IO.Compression.CompressionMode]::Decompress)
+        try {
+            $block = New-Object byte[] 1048576
+            $prefix = 'Timestamp,Comp,Artifact,'
+            $header = ''
+            $size = [long]0
+            while (($read = $gzip.Read($block, 0, $block.Length)) -gt 0) {
+                if ($header.Length -lt $prefix.Length) {
+                    $header += [Text.Encoding]::ASCII.GetString($block, 0, [Math]::Min($read, $prefix.Length))
+                }
+                $size += $read
+                if (Test-IbisProcessCancellationRequested) { throw 'Cancelled during timeline verification.' }
+            }
+            if (-not $header.StartsWith($prefix) -or ($size % 4294967296L) -ne [BitConverter]::ToUInt32($trailer, 0)) {
+                throw 'Unexpected timeline CSV header or incomplete gzip data.'
+            }
+        }
+        finally { $gzip.Dispose() }
+    }
+    finally { $stream.Dispose() }
+}
+
+function Get-IbisJunteiFreeBytes {
+    param([string]$Path)
+    try {
+        $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path))
+        [IO.DriveInfo]::new($root).AvailableFreeSpace
+    }
+    catch { return $null }
+}
+
+function Get-IbisJunteiTimelineSpace {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)]$Report,
+        [Parameter(Mandatory = $true)][string]$ScratchPath
+    )
+    $seen = @{}
+    $bytes = [long]0
+    foreach ($task in $Report.Tasks) {
+        if ($task.Status -ne 'succeeded') { continue }
+        foreach ($file in $task.Files) {
+            if ($file -notmatch '\.csv$' -or $file -match '(^|[\\/])IIS-Requests\.csv$' -or $seen.ContainsKey($file)) { continue }
+            $seen[$file] = $true
+            $bytes += (Get-Item -LiteralPath (Join-Path $Directory $file) -Force -ErrorAction Stop).Length
+        }
+    }
+    # The NTFS trial used at least 7.85 times the table bytes. Allow extra
+    # space for the final gzip. Actual usage depends on timestamp density.
+    $estimate = 10L * $bytes + 1GB
+    $free = Get-IbisJunteiFreeBytes -Path $ScratchPath
+    $state = if ($null -eq $free) { 'Unknown' } elseif ($free -lt $estimate) { 'Low' } else { 'Ready' }
+    $available = if ($null -eq $free) { 'could not be determined' } else { '{0:N2} GiB' -f ($free / 1GB) }
+    $message = 'Timeline sort estimate {0:N2} GiB for {1:N2} GiB of tables. Available space on {2} is {3}. Actual usage can vary.' -f
+        ($estimate / 1GB), ($bytes / 1GB), [IO.Path]::GetPathRoot($ScratchPath), $available
+    [pscustomobject]@{
+        State = $state; ScratchPath = $ScratchPath; TableCount = $seen.Count; TableBytes = $bytes
+        EstimateBytes = $estimate; AvailableBytes = $free; Message = $message; Decision = 'Pending'
+    }
+}
+
+function Invoke-IbisJunteiTimeline {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$ToolsRoot,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$ToolDefinitions,
+        [Parameter(Mandatory = $true)][string]$SourceRoot,
+        [Parameter(Mandatory = $true)][string]$OutputRoot,
+        [string]$SelectedOutputRoot = $OutputRoot,
+        [string]$Hostname = '',
+        $CollectionResult,
+        [scriptblock]$ConfirmSpace,
+        [string]$ProgressPath,
+        [int]$ProgressIndex = 0,
+        [int]$ProgressTotal = 0
+    )
+    $ErrorActionPreference = 'Stop'
+    $safeHost = ConvertTo-IbisSafeFileName -Value $Hostname -DefaultValue ''
+    $hostRoot = Get-IbisHostOutputRoot -OutputRoot $OutputRoot -Hostname $safeHost
+    $output = Join-Path $hostRoot 'Juntei'
+    $parsed = Join-Path $output 'Parsed'
+    $result = [pscustomobject]@{
+        ModuleId = 'juntei-timeline'; HostOutputRoot = $hostRoot; OutputDirectory = $parsed
+        OutputPath = $null; JsonPath = $null; Status = 'Skipped'
+        Message = 'No complete Juntei collection from this run. Earlier results were not used.'
+    }
+    if ($CollectionResult.Status -notin 'Completed','Completed With Warnings' -or
+        $CollectionResult.ModuleId -ne 'juntei' -or $CollectionResult.CollectionId -notmatch '^[a-f0-9]{32}$' -or
+        $CollectionResult.SourceDirectory -ne $SourceRoot -or $CollectionResult.OutputDirectory -ne $output) {
+        return $result
+    }
+
+    Assert-IbisJunteiOutput $SourceRoot $output $parsed
+    $runId = [guid]::NewGuid().ToString('N')
+    $work = Join-Path $output "_Working\$runId"
+    [void][IO.Directory]::CreateDirectory($work)
+    $name = New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'Juntei-SuperTimeline.csv.gz'
+    $stage = Join-Path $work $name
+    $final = Join-Path $parsed $name
+    $result.JsonPath = Join-Path $work (New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'Juntei-Timeline.json')
+    $summary = [pscustomobject]@{
+        ModuleId = $result.ModuleId; Created = (Get-Date).ToString('o'); SourceRoot = $SourceRoot
+        CollectionId = $CollectionResult.CollectionId; CollectionSummary = $CollectionResult.JsonPath
+        OutputPath = $null; StagingPath = $stage; WorkingDirectory = $parsed
+        SHA256 = $CollectionResult.SHA256; CommandLine = $null; ExitCode = $null
+        Events = $null; Untimed = $null; Diagnostics = @(); Warnings = @(); Status = 'Failed'; Message = ''
+        SpaceCheck = $null
+    }
+    $processResult = $null
+    try {
+        $marker = Get-Content -LiteralPath (Join-Path $parsed '.ibis-juntei') -Raw
+        if ($marker.Trim() -ne $CollectionResult.CollectionId) { throw 'Juntei collection was replaced before sorting.' }
+        $report = Read-IbisJunteiManifest -Directory $parsed -Sigma $CollectionResult.Sigma
+        if ($report.Failed -or -not $report.Succeeded) { throw 'The collection manifest is incomplete.' }
+        # 1.3.0 infers the evidence location from the directory name in the
+        # portable manifest. A same-named host folder can also match that name.
+        $scratch = $work
+        $evidenceName = [IO.Path]::GetFileName($SourceRoot.TrimEnd('\','/'))
+        if ($evidenceName -and ($work -split '[\\/]') -contains $evidenceName) {
+            if (-not (Test-IbisPathInsideRoot $hostRoot $SelectedOutputRoot) -or
+                ($SelectedOutputRoot -split '[\\/]') -contains $evidenceName) {
+                throw "Juntei treats the output folder named $evidenceName as evidence. Select its parent as the output root and keep the hostname."
+            }
+            $scratch = Join-Path $SelectedOutputRoot "_Working\Juntei-$runId"
+            Assert-IbisJunteiOutput $SourceRoot $scratch $scratch
+            [void][IO.Directory]::CreateDirectory($scratch)
+            $stage = Join-Path $scratch $name
+            $summary.StagingPath = $stage
+        }
+        if (Test-Path -LiteralPath $final) { throw "Timeline already exists at $final." }
+        $tool = Get-IbisToolDefinitionById -ToolDefinitions $ToolDefinitions -Id 'juntei'
+        if (-not $tool) { throw 'Juntei is not configured.' }
+        $exe = Get-IbisToolExpectedPath -ToolsRoot $ToolsRoot -ToolDefinition $tool
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Use Download Missing Tools to install Juntei.' }
+        if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $summary.SHA256) { throw 'Juntei changed after collection parsing. Rerun both modules.' }
+        $check = Get-IbisJunteiTimelineSpace -Directory $parsed -Report $report -ScratchPath $scratch
+        $summary.SpaceCheck = $check
+        $level = if ($check.State -eq 'Ready') { 'Info' } else { 'Warning' }
+        Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'juntei-timeline' -ToolName 'Juntei sorted timeline' -Stage 'Disk space' -Message $check.Message -Index $ProgressIndex -Total $ProgressTotal -Status $level
+        if ($check.State -eq 'Ready') { $check.Decision = 'Proceed' }
+        else {
+            $check.Decision = 'Skip'
+            if ($ConfirmSpace -and (& $ConfirmSpace $check) -eq $true) {
+                $check.Decision = 'Override'
+                $summary.Warnings += "Analyst continued after a disk space warning. $($check.Message)"
+            }
+        }
+        if (Test-IbisProcessCancellationRequested) { $check.Decision = 'Cancelled'; throw 'Cancelled before sorting.' }
+        if ($check.Decision -eq 'Skip') {
+            $summary.Status = 'Skipped'
+            $summary.Message = "Timeline skipped after the disk space check. $($check.Message) Parsed tables remain available."
+            $result.Status = $summary.Status
+            $result.Message = $summary.Message
+            $summary | ConvertTo-Json -Depth 6 | Out-File -LiteralPath $result.JsonPath -Encoding UTF8
+            return $result
+        }
+        $arguments = @('super-timeline','-d',$parsed,'-o',$stage,'--sort','--temp-dir',$scratch,'-K')
+        $summary.CommandLine = ConvertTo-IbisCommandLine -CommandSpec ([pscustomobject]@{ FilePath = $exe; ArgumentList = $arguments })
+        $processResult = Invoke-IbisProcessCapture -FilePath $exe -ArgumentList $arguments -WorkingDirectory $parsed
+        $summary.ExitCode = $processResult.ExitCode
+        if ($processResult.Cancelled -or (Test-IbisProcessCancellationRequested)) { throw 'Timeline sorting cancelled.' }
+        if ($processResult.ExitCode -ne 0) { throw "Juntei timeline ended with $(Format-IbisProcessExitCode $processResult.ExitCode)." }
+        if ($processResult.StandardOutput -match 'Timeline events:\s*([\d,]+)') { $summary.Events = [long]($Matches[1] -replace ',','') }
+        if ($processResult.StandardOutput -match 'Untimed records:\s*([\d,]+)') { $summary.Untimed = [long]($Matches[1] -replace ',','') }
+        if ($processResult.StandardError) {
+            $stderr = Join-Path $work 'timeline.stderr.txt'
+            $processResult.StandardError | Out-File -LiteralPath $stderr -Encoding UTF8
+            $summary.Diagnostics += $stderr
+            $summary.Warnings += 'Review timeline stderr.'
+        }
+        if ($CollectionResult.Status -eq 'Completed With Warnings') { $summary.Warnings += 'Review collection warnings and computer identities.' }
+        Assert-IbisJunteiTimeline -Path $stage
+        if ((Get-Content -LiteralPath (Join-Path $parsed '.ibis-juntei') -Raw).Trim() -ne $summary.CollectionId) { throw 'Collection changed during sorting.' }
+        [IO.File]::Move($stage, $final)
+        $result.OutputPath = $final
+        $summary.OutputPath = $final
+        $result.Status = if ($summary.Warnings.Count) { 'Completed With Warnings' } else { 'Completed' }
+        $result.Message = 'Sorted UTC timeline from the full pass only. Routine IIS requests and targeted passes excluded.'
+        if ($null -ne $summary.Events) { $result.Message += " Events: $($summary.Events)." }
+        if ($null -ne $summary.Untimed) { $result.Message += " Untimed records: $($summary.Untimed)." }
+        if ($summary.Warnings.Count) { $result.Message += ' ' + ($summary.Warnings -join ' ') }
+    }
+    catch {
+        $result.Status = if ($processResult.Cancelled -or (Test-IbisProcessCancellationRequested)) { 'Cancelled' } else { 'Failed' }
+        $result.Message = $_.Exception.Message
+        $summary.Diagnostics = @(Save-IbisToolOutputForFailure -WorkingDirectory $work -BaseFileName 'timeline' -ProcessResult $processResult)
+    }
+    $summary.Status = $result.Status
+    $summary.Message = $result.Message
+    $summary | ConvertTo-Json -Depth 6 | Out-File -LiteralPath $result.JsonPath -Encoding UTF8
+    $result
+}
+
+function Get-IbisJunteiIisArgumentList {
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [bool]$Sigma = $true
+    )
+    $arguments = @('parse-file', 'iis', '-d', $Directory, '-o', $Destination, '-K')
+    if ($Sigma) { $arguments += '--sigma' }
+    $arguments
+}
+
+function Get-IbisJunteiRequestCoverage {
+    param([string]$Requests, [string]$SourceRoot)
+
+    Initialize-IbisIisW3CLogType
+    [IbisIis.RequestLines]::Read($Requests, $SourceRoot, { Test-IbisProcessCancellationRequested })
+}
+
+function Test-IbisJunteiSiteCoverage {
+    param($Counts, [string]$Directory)
+
+    if (-not $Counts.Count) { return $false }
+    $files = @(Get-ChildItem -LiteralPath $Directory -File -Filter '*.log' -Force -ErrorAction Stop | Where-Object Length -gt 0)
+    if (-not $files.Count) { return $false }
+    foreach ($file in $files) {
+        if (-not $Counts.ContainsKey($file.FullName) -or (Test-IbisProcessCancellationRequested)) { return $false }
+        $expected = $Counts[$file.FullName]
+        $scan = [IbisIis.W3CLog]::Scan($file.FullName, 0, $expected, { Test-IbisProcessCancellationRequested })
+        if (-not $scan -or -not $scan.IsW3C -or $scan.BadRowCount -or $scan.DataRowCount -ne $expected.Count) { return $false }
+    }
+    $true
+}
+
+function Invoke-IbisJunteiIisSite {
+    param($Location, $ToolPath, $WorkingDirectory, $SitesDirectory, [bool]$Sigma)
+
+    $ErrorActionPreference = 'Stop'
+    $name = $Location.OutputName
+    $stage = Join-Path $WorkingDirectory $name
+    $final = Join-Path $SitesDirectory $name
+    $result = [pscustomobject]@{
+        Service = $name
+        SiteName = $Location.SiteName
+        Version = $null
+        RequestCount = $null
+        RuleMatches = $null
+        SourcePath = $Location.Path
+        Status = 'Failed'
+        Message = ''
+        CommandLine = $null
+        ExitCode = $null
+        StagingPath = $stage
+        OutputDirectory = $null
+        Files = @()
+        Diagnostics = @()
+        Warnings = @()
+    }
+    $processResult = $null
+    try {
+        if (Test-IbisProcessCancellationRequested) {
+            $result.Status = 'Cancelled'
+            throw 'Cancelled before starting this site.'
+        }
+        # Keep rotations together. Juntei needs original line numbers and field headers.
+        $arguments = @(Get-IbisJunteiIisArgumentList -Directory $Location.Path -Destination $stage -Sigma $Sigma)
+        $result.CommandLine = ConvertTo-IbisCommandLine -CommandSpec ([pscustomobject]@{ FilePath = $ToolPath; ArgumentList = $arguments })
+        $processResult = Invoke-IbisProcessCapture -FilePath $ToolPath -ArgumentList $arguments -WorkingDirectory $WorkingDirectory
+        $result.ExitCode = $processResult.ExitCode
+        $text = [string]$processResult.StandardOutput
+        if ($text -match 'Version:\s*(\d+\.\d+\.\d+)') { $result.Version = $Matches[1] }
+        if ($text -match 'Requests:\s*([\d,]+)') { $result.RequestCount = [long]($Matches[1] -replace ',','') }
+        if ($Sigma -and $text -match 'Rule matches:\s*([\d,]+)') { $result.RuleMatches = [long]($Matches[1] -replace ',','') }
+        $iisWarning = Get-IbisJunteiIisWarning -Text $text
+        if ($iisWarning) { $result.Warnings += $iisWarning }
+        if ($processResult.Cancelled -or (Test-IbisProcessCancellationRequested)) {
+            $result.Status = 'Cancelled'
+            throw 'Cancelled during processing. Any partial files remain under _Working.'
+        }
+        if ($processResult.ExitCode -ne 0) {
+            throw "Juntei ended with $(Format-IbisProcessExitCode -ExitCode $processResult.ExitCode). See _Working for diagnostics."
+        }
+
+        $tables = @(Get-ChildItem -LiteralPath $stage -File -Filter '*.csv' -Force | Where-Object { $_.Length -gt 0 } | Sort-Object Name)
+        if (-not $tables.Count) { throw 'No non-empty CSV was produced. Coverage is unknown.' }
+        $requests = @($tables | Where-Object { $_.Name -match 'request' })
+        if (-not $requests.Count) {
+            $result.Warnings += 'No requests table identified. Check coverage.'
+        }
+        foreach ($request in $requests) {
+            if (@(Get-Content -LiteralPath $request.FullName -TotalCount 2).Count -lt 2) {
+                $result.Warnings += "$($request.Name) contains no request rows. Check coverage."
+            }
+        }
+        if ($Sigma -and -not @($tables | Where-Object { $_.Name -match 'alert' }).Count) {
+            $result.Warnings += 'No alerts table identified. A zero alert count cannot be confirmed.'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($processResult.StandardError)) {
+            $stderrPath = Join-Path $WorkingDirectory "$name-stderr.txt"
+            $processResult.StandardError | Out-File -LiteralPath $stderrPath -Encoding UTF8
+            $result.Diagnostics += $stderrPath
+            $result.Warnings += 'Juntei wrote to stderr. Review the saved messages.'
+        }
+        Publish-IbisJunteiDirectory -Stage $stage -Destination $final
+        $result.OutputDirectory = $final
+        $result.Files = @($tables | ForEach-Object { $_.Name })
+        $result.Status = if ($result.Warnings.Count) { 'Completed With Warnings' } else { 'Completed' }
+        $result.Message = "$($tables.Count) CSV file(s). $($result.Warnings -join ' ')".Trim()
+        if ($null -ne $result.RequestCount) { $result.Message += " Requests: $($result.RequestCount)." }
+        if ($null -ne $result.RuleMatches) { $result.Message += " Rule matches: $($result.RuleMatches)." }
+    }
+    catch {
+        if (Test-IbisProcessCancellationRequested) { $result.Status = 'Cancelled' }
+        $result.Message = $_.Exception.Message
+        $result.Diagnostics = @(Save-IbisToolOutputForFailure -WorkingDirectory $WorkingDirectory -BaseFileName $name -ProcessResult $processResult)
+    }
+    $result
+}
+
+function Write-IbisJunteiIisIndex {
+    param($Summary, [string]$Path)
+
+    $scan = if ($Summary.Sigma) { 'Bundled Sigma rules requested' } else { 'Sigma disabled' }
+    $html = @(
+        '<!doctype html><html lang="en"><meta charset="utf-8"><title>Juntei IIS results</title>'
+        '<style>body{font:16px Segoe UI,sans-serif;margin:3%;color:#163449}th,td{padding:.65em;text-align:left;border-bottom:1px solid #ccd}a{color:#065b87}</style>'
+        '<h1>Juntei IIS results</h1>'
+        "<p>$scan &middot; $($Summary.Created) &middot; $($Summary.Status)</p>"
+        '<p>Match SourceFile and SourceLine to the original request. Check the HTTP response and host evidence before concluding that a request succeeded. Request times are UTC.</p>'
+        '<p>Counts from different parsers may overlap. See the summary under _Working for command lines and diagnostics.</p>'
+        foreach ($warning in $Summary.Warnings) { "<p>$([Net.WebUtility]::HtmlEncode($warning))</p>" }
+        '<table><tr><th>Service and site</th><th>Source</th><th>Result</th><th>Tables</th></tr>'
+        foreach ($site in $Summary.Services) {
+            $label = [Net.WebUtility]::HtmlEncode("$($site.Service) $($site.SiteName)")
+            $source = [Net.WebUtility]::HtmlEncode($site.SourcePath)
+            $detail = [Net.WebUtility]::HtmlEncode("$($site.Status) - $($site.Message)")
+            "<tr><td>$label</td><td>$source</td><td>$detail</td><td>"
+            if ($site.CollectionIndex) {
+                '<a href="../../../Juntei/Parsed/{0}">Collection tables by computer</a>' -f [Uri]::EscapeDataString($site.CollectionIndex)
+            }
+            foreach ($file in $site.Files) {
+                $href = [Uri]::EscapeDataString($site.Service) + '/' + [Uri]::EscapeDataString($file)
+                '<a href="{0}">{1}</a><br>' -f $href, [Net.WebUtility]::HtmlEncode($file)
+            }
+            '</td></tr>'
+        }
+        '</table></html>'
+    )
+    $html | Out-File -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop
+}
+
+function Invoke-IbisJunteiIis {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$ToolsRoot,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$ToolDefinitions,
+        [Parameter(Mandatory = $true)][string]$SourceRoot,
+        [Parameter(Mandatory = $true)][string]$OutputRoot,
+        [string]$Hostname = '',
+        [bool]$Sigma = $true,
+        $CollectionResult,
+        [string]$ProgressPath,
+        [int]$ProgressIndex = 0,
+        [int]$ProgressTotal = 0
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $safeHost = ConvertTo-IbisSafeFileName -Value $Hostname -DefaultValue ''
+    $hostRoot = Get-IbisHostOutputRoot -OutputRoot $OutputRoot -Hostname $safeHost
+    $output = Get-IbisIisToolOutputDirectory -OutputRoot $OutputRoot -Hostname $safeHost -ToolFolder 'Juntei'
+    $result = [pscustomobject]@{
+        ModuleId = 'iis-juntei'
+        SourceDirectory = $SourceRoot
+        HostOutputRoot = $hostRoot
+        OutputDirectory = $output
+        OutputPath = $null
+        JsonPath = $null
+        Status = 'Skipped'
+        Message = ''
+    }
+    $discovery = Get-IbisIisLogDiscovery -SourceRoot $SourceRoot
+    $warnings = @($discovery.Warnings)
+    $locations = @($discovery.Locations | Where-Object { $_.Service -match '^W3SVC\d*$' })
+    # A small export may start at the service itself or at its LogFiles parent.
+    if (-not (Test-Path -LiteralPath $SourceRoot -PathType Container)) {
+        $result.Message = "Source directory is missing at $SourceRoot."
+        return $result
+    }
+    $source = Get-Item -LiteralPath $SourceRoot -Force
+    if ($source.Name -match '^W3SVC\d*$') {
+        $locations = @([pscustomobject]@{ Service = $source.Name; OutputName = $source.Name; Path = $source.FullName })
+    }
+    elseif (-not $locations.Count) {
+        $locations = @(Get-ChildItem -LiteralPath $SourceRoot -Directory -Force -Filter 'W3SVC*' |
+            Where-Object { $_.Name -match '^W3SVC\d*$' } |
+            ForEach-Object { [pscustomobject]@{ Service = $_.Name; OutputName = $_.Name; Path = $_.FullName } })
+    }
+    $eligible = @(foreach ($location in $locations) {
+        try {
+            if (-not (Test-IbisPathInsideRoot -Path $location.Path -RootPath $SourceRoot)) { throw 'Outside the selected evidence.' }
+            $log = Get-ChildItem -LiteralPath $location.Path -File -Filter '*.log' -Force |
+                Where-Object { $_.Length -gt 0 } | Select-Object -First 1
+            if ($log) { $location }
+        }
+        catch { $warnings += "$($location.Path) could not be checked. $($_.Exception.Message)" }
+    })
+    if (-not $eligible.Count) {
+        $result.Message = "No non-empty W3SVC web log files found. $($warnings -join ' ')".Trim()
+        return $result
+    }
+
+    $sites = Join-Path $output 'Sites'
+    $work = Join-Path $output '_Working'
+    Assert-IbisJunteiOutput $SourceRoot $output $sites
+    $run = Join-Path $work ([guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($run)
+    $result.JsonPath = Join-Path $run (New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'Juntei-IIS.json')
+    $summary = [pscustomobject]@{
+        ModuleId = $result.ModuleId
+        Created = (Get-Date).ToString('o')
+        SourceRoot = $SourceRoot
+        OutputDirectory = $output
+        EligibleLocations = @($eligible | Select-Object OutputName, SiteName, Path)
+        PreviousSites = $null
+        ToolPath = $null
+        Version = $null
+        SHA256 = $null
+        Sigma = $Sigma
+        Probe = $null
+        Services = @()
+        Warnings = $warnings
+        Status = 'Failed'
+        Message = ''
+    }
+    $progress = @{ ProgressPath = $ProgressPath; ToolId = 'iis-juntei'; ToolName = 'Juntei (IIS access logs)'; Index = $ProgressIndex; Total = $ProgressTotal }
+    try {
+        if (Test-Path -LiteralPath $sites) {
+            if (-not (Test-Path -LiteralPath (Join-Path $sites '.ibis-juntei') -PathType Leaf)) {
+                throw "Unmanaged directory at $sites. Select another output folder."
+            }
+        }
+        $tool = Get-IbisToolDefinitionById -ToolDefinitions $ToolDefinitions -Id 'juntei'
+        if (-not $tool) { throw 'Juntei is not configured. Check tools\juntei.json.' }
+        $summary.ToolPath = Get-IbisToolExpectedPath -ToolsRoot $ToolsRoot -ToolDefinition $tool
+        if (-not (Test-Path -LiteralPath $summary.ToolPath -PathType Leaf)) {
+            throw "Juntei missing at $($summary.ToolPath). Use Download Missing Tools on Setup tools."
+        }
+        $summary.SHA256 = (Get-FileHash -LiteralPath $summary.ToolPath -Algorithm SHA256).Hash
+        $probe = Invoke-IbisProcessCapture -FilePath $summary.ToolPath -ArgumentList @('parse-file','iis','--help') -WorkingDirectory $run -TimeoutSeconds 10
+        $summary.Probe = [pscustomobject]@{ CommandLine = $probe.CommandLine; ExitCode = $probe.ExitCode }
+        $help = "$($probe.StandardOutput) $($probe.StandardError)"
+        $summary.Version = [regex]::Match($help, '\b\d+\.\d+\.\d+\b').Value
+        if ($probe.Cancelled -or $probe.TimedOut -or $probe.ExitCode -ne 0 -or $help -notmatch '--directory\b' -or ($Sigma -and $help -notmatch '--sigma(?![-\w])')) {
+            $summary.Probe | Add-Member NoteProperty Diagnostics @(Save-IbisToolOutputForFailure -WorkingDirectory $run -BaseFileName 'help' -ProcessResult $probe)
+            if ($probe.Cancelled) { $result.Status = 'Cancelled'; throw 'Cancelled during Juntei capability check.' }
+            throw "Could not verify Juntei IIS options ($(Format-IbisProcessExitCode $probe.ExitCode)). Update Juntei on Setup tools."
+        }
+
+        # Move earlier results only once the tool is present and its options are
+        # verified, so a missing or outdated tool leaves the last good Sites folder in place.
+        if (Test-Path -LiteralPath $sites) {
+            $summary.PreviousSites = Move-IbisExistingDirectoryToBackup -DirectoryPath $sites -BackupRoot $run
+            Write-IbisProgressEvent @progress -Stage 'Backup' -Message "Moved $sites to $($summary.PreviousSites)"
+        }
+        [void][IO.Directory]::CreateDirectory($sites)
+        $summary.Created | Out-File -LiteralPath (Join-Path $sites '.ibis-juntei') -Encoding ASCII
+        $coverage = @{}
+        if ($CollectionResult.Status -eq 'Completed' -and $CollectionResult.Requests -and
+            $CollectionResult.SourceDirectory -eq $SourceRoot -and $CollectionResult.HostOutputRoot -eq $hostRoot -and
+            $CollectionResult.SHA256 -eq $summary.SHA256 -and $CollectionResult.Sigma -eq $Sigma) {
+            try {
+                $summary.Version = $CollectionResult.Version
+                Write-IbisProgressEvent @progress -Stage 'Coverage' -Message 'Checking which original logs appear in the current Juntei requests table.'
+                $coverage = Get-IbisJunteiRequestCoverage -Requests $CollectionResult.Requests -SourceRoot $SourceRoot
+            }
+            catch { $summary.Warnings += "Unable to verify collection coverage. $($_.Exception.Message)" }
+        }
+        foreach ($location in $eligible) {
+            $covered = $false
+            try { $covered = Test-IbisJunteiSiteCoverage -Counts $coverage -Directory $location.Path }
+            catch { $summary.Warnings += "$($location.OutputName) coverage check failed. $($_.Exception.Message)" }
+            if ($covered) {
+                $site = [pscustomobject]@{
+                    Service = $location.OutputName; SiteName = $location.SiteName; SourcePath = $location.Path
+                    Status = 'Completed'; Files = @(); CollectionIndex = [IO.Path]::GetFileName($CollectionResult.OutputPath)
+                    Message = 'Reused this run''s collection IIS results. Filter the shared requests by SourceFile.'
+                }
+                $summary.Services += $site
+                Write-IbisProgressEvent @progress -Stage 'Coverage' -Message "$($site.Service) $($site.Message)"
+                continue
+            }
+            if ($CollectionResult.Requests) {
+                $summary.Warnings += "$($location.OutputName) coverage could not be verified. Use the separate site results and do not add counts from both passes."
+            }
+            Write-IbisProgressEvent @progress -Stage 'IIS service' -Message "Juntei $($location.OutputName), Sigma=$Sigma, source $($location.Path)"
+            $site = Invoke-IbisJunteiIisSite -Location $location -ToolPath $summary.ToolPath -WorkingDirectory $run -SitesDirectory $sites -Sigma $Sigma
+            $summary.Services += $site
+            if ($site.Version) { $summary.Version = $site.Version }
+            Write-IbisProgressEvent @progress -Stage 'IIS service' -Status $site.Status -Message "$($site.Service) $($site.Message) $($site.OutputDirectory)"
+            if ($site.Status -eq 'Cancelled') { break }
+        }
+        $done = @($summary.Services | Where-Object { $_.Status -like 'Completed*' })
+        $failed = @($summary.Services | Where-Object { $_.Status -eq 'Failed' } | ForEach-Object { "$($_.Service) $($_.Message)" })
+        $result.Status = if ($site.Status -eq 'Cancelled') { 'Cancelled' }
+            elseif (-not $done.Count) { 'Failed' }
+            elseif ($summary.Warnings.Count -or @($summary.Services | Where-Object { $_.Status -ne 'Completed' }).Count) { 'Completed With Warnings' }
+            else { 'Completed' }
+        $result.Message = "Juntei IIS completed $($done.Count) of $($eligible.Count) service folders. Sigma requested=$Sigma. $($failed -join ' ')".Trim()
+        foreach ($service in $done) {
+            foreach ($warning in $service.Warnings) { $result.Message += " $($service.Service) - $warning" }
+        }
+        $summary.Status = $result.Status
+        $index = Join-Path $sites (New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'Juntei-IIS.html')
+        Write-IbisJunteiIisIndex -Summary $summary -Path $index
+        $result.OutputPath = $index
+    }
+    catch {
+        if ($result.Status -ne 'Cancelled') { $result.Status = 'Failed' }
+        $result.Message = $_.Exception.Message
+    }
+    $summary.Status = $result.Status
+    $summary.Message = $result.Message
+    $summary | ConvertTo-Json -Depth 8 | Out-File -LiteralPath $result.JsonPath -Encoding UTF8
+    $result
 }
 
 function Get-IbisRegexValue {
@@ -10583,6 +12134,14 @@ Export-ModuleMember -Function ConvertFrom-IbisLogParserOutput
 Export-ModuleMember -Function New-IbisIisLogParserServicePlan
 Export-ModuleMember -Function Write-IbisIisLogParserPartsNote
 Export-ModuleMember -Function Invoke-IbisIisLogParser
+Export-ModuleMember -Function Get-IbisJunteiIisArgumentList
+Export-ModuleMember -Function Invoke-IbisJunteiIis
+Export-ModuleMember -Function Invoke-IbisJunteiCollection
+Export-ModuleMember -Function Invoke-IbisJunteiTimeline
+Export-ModuleMember -Function Invoke-IbisJunteiPersistence
+Export-ModuleMember -Function Get-IbisJunteiTimelineSpace
+Export-ModuleMember -Function Read-IbisJunteiManifest
+Export-ModuleMember -Function Write-IbisResultsIndex
 Export-ModuleMember -Function Get-IbisRegexValue
 Export-ModuleMember -Function ConvertFrom-IbisSystemSummaryRegRipperOutput
 Export-ModuleMember -Function Format-IbisSystemSummaryText

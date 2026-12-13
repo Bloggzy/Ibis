@@ -136,6 +136,14 @@ This roadmap reflects the current state as of `v0.7.1`. The major first-pass pro
 
 ## Validation With Real Evidence
 
+- [x] Verify the Juntei 1.3.0 ZIP, native manifests, synthetic rotations, clean and matching scans, multi-host discovery and cancellation.
+- [x] Exercise Juntei with synthetic header changes, short and extra rows, duplicate source lines, locked reruns and a 100,000-request reconciliation benchmark.
+- [x] Verify USB and NTFS CTF timeline ordering, measure NTFS sort space and check partial Windows Search failures on an Auto collection.
+- [ ] Check the sort estimate on additional large collections and validate real IIS exports with varied field sets.
+- [x] Add standalone Persistence Hunter, options, report filters, coverage checks and reuse of compatible full collection tables.
+- [x] Add current-run HTML and CSV navigation and optional Juntei sorted timelines.
+- [ ] Evaluate Hayabusa timeline import with verified same-host, same-run JSONL and measure sorting cost on larger collections.
+
 - [ ] Confirm EvtxECmd output naming and useful default exports with representative evidence.
 - [ ] Confirm DuckDB event log summaries against large EvtxECmd CSVs.
 - [ ] Confirm Hayabusa command switches and rule update workflow against representative event logs.

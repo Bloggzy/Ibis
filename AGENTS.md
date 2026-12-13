@@ -6,7 +6,7 @@ Ibis is a Windows PowerShell DFIR orchestration tool. It prepares common forensi
 
 The project is a fresh build from scratch. It utilises proven analyst workflow knowledge, command lines, and edge cases while keeping the implementation maintainable, testable, and extendable.
 
-Current version: `v0.8.1`.
+Current version: `v0.8.7`.
 
 ## Build From Scratch Shape
 
@@ -134,6 +134,7 @@ Current tool set includes:
 - RegRipper.
 - Hayabusa.
 - Takajo.
+- Juntei (full collection, IIS W3C and optional bundled Sigma rules).
 - Chainsaw.
 - DuckDB CLI.
 - NirSoft BrowsingHistoryView.
@@ -262,6 +263,10 @@ Within a module, avoid stopping all artefacts because one source, parser, rename
 - ParseUSBs: stage system hives and transaction logs, per-user `NTUSER.dat` hives and logs, user LNK files, and supported USB event logs under `USB\_Working`; clear read-only attributes on the staged copies; accept Velociraptor percent-encoded event log names and stage them under the canonical Windows name; run one staged volume-mode pass only, because explicit hive mode crashes in ParseUSBs 1.8; leave zero-byte event logs out of the staging area, because ParseUSBs memory-maps every log it finds and dies on an empty one, losing the registry and LNK results too; treat "no USB device connections found" as a completed result rather than a failure.
 - IIS Config: copy, never move, `inetsrv\config\*.config`, `inetpub\history`, `web.config` under each web root, .NET `web.config`/`machine.config`, and Failed Request Tracing files into `IIS\Config`, keeping the source-relative path. Read `applicationHost.config` with `Read-IbisXmlDocument` (no DTD processing). Map configured paths with `Resolve-IbisIisEvidencePath`: the source root stands for the system drive, and a path on another drive or a share is a warning, not an error.
 - Log Parser (IIS logs): use `-i:W3C`, never `-i:IISW3C`, which returns no rows for FTP logs or any custom field. Always pass `-oCodepage:65001`. Never hand Log Parser a log Ibis has not checked: `-i:W3C` joins a short row to the next row, pushes extra fields into the last column, keeps the first `#Fields` set for a whole file, and writes no CSV when the last line is cut off, all without an error. Scan with `Get-IbisIisW3CLogScan`; give any file with bad rows or more than one `#Fields` set a fixed copy with `Write-IbisIisW3CFilteredCopy`, which keeps line numbers by writing `#Remark` lines; write one CSV per `#Fields` set, with a `HOSTNAME-IIS-<Service>-Parts-Explained.txt` note beside them when there is more than one; list removed rows in `RejectedRows.csv`; check Log Parser's `Elements output` against the scanner's count. Log Parser's negative exit codes are HRESULTs, not crashes. Log Parser is 32-bit, so send live `System32` paths through `ConvertTo-IbisWow64VisiblePath`.
+- Juntei (full collection): opt-in; warn before the run that output can be large and sensitive. Run `auto-parse -d <source> -o <stage> -K`, adding `--sigma` only when the shared Juntei Sigma checkbox is on. Stage under `Juntei\_Working\<run id>`, check the version 2 `manifest.json` against `manifest.csv` with `Read-IbisJunteiManifest`, and promote to `Juntei\Parsed` only when no task failed. A failed run with successful tasks stays Failed, but gets a partial index under `_Working`; never feed it to the timeline or IIS reuse. Mark managed folders with `.ibis-juntei` and refuse to replace an unmarked folder. Check the tool is present before moving the earlier `Parsed` folder to `_Working`.
+- Juntei sorted timeline: depends on this run's full collection only, never an earlier one. Check the collection id marker and that the executable hash is unchanged. Estimate scratch space with `Get-IbisJunteiTimelineSpace`; on low or unknown space ask in the GUI and skip by default. Verify the gzip trailer with `Assert-IbisJunteiTimeline` before publishing.
+- Juntei Persistence Hunter: output under `Persistence\Juntei`. Reuse full-collection tables only when coverage is off, correlation is on, no custom profile is set, and the collection ran with `--min-severity info`; otherwise run `persistence-hunter` separately.
+- Juntei (IIS access logs): run `parse-file iis` once per W3SVC folder so rotations keep their line numbers. Probe `parse-file iis --help` for `--directory` and `--sigma` before use. Reuse full-collection requests for a site only when `Test-IbisJunteiSiteCoverage` matches every original line; otherwise run the site separately. Move the earlier `Sites` folder only after the tool and probe pass.
 
 ## Versioning
 

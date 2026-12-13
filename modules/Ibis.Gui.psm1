@@ -1085,9 +1085,13 @@ function Start-IbisProcessingRunspace {
 
         [string]$ProgressPath,
 
-        [string]$ControlPath
+        [string]$ControlPath,
+        [bool]$JunteiSigma = $true,
+        [switch]$PromptForTimelineSpace,
+        [hashtable]$HuntOptions = @{}
     )
 
+    $spacePrompt = if ($PromptForTimelineSpace) { [hashtable]::Synchronized(@{ Message = ''; Decision = '' }) }
     $coreModulePath = Join-Path $ProjectRoot 'modules\Ibis.Core.psm1'
     $scriptBlock = {
         param(
@@ -1100,7 +1104,10 @@ function Start-IbisProcessingRunspace {
             [string]$Hostname,
             [string]$CoreModulePath,
             [string]$ProgressPath,
-            [string]$ControlPath
+            [string]$ControlPath,
+            [bool]$JunteiSigma,
+            [hashtable]$SpacePrompt,
+            [hashtable]$HuntOptions
         )
 
         $ErrorActionPreference = 'Stop'
@@ -1190,6 +1197,12 @@ function Start-IbisProcessingRunspace {
             }
             foreach ($item in @($removed | Sort-Object Path)) {
                 Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'file-audit' -ToolName $Context -Stage 'File audit' -Message "$($item.Type) removed: $($item.Path)" -Index $Index -Total $Total -Status 'Audit'
+            }
+            # Reuse the audit rather than enumerating old files as new results.
+            if (-not $Before.Truncated -and -not $After.Truncated) {
+                foreach ($entry in @($created.ToArray()) + @($updated.ToArray())) {
+                    if ($entry.Type -eq 'File' -and $entry.Path -notmatch '[\\/]_Working[\\/]') { $entry.Path }
+                }
             }
         }
 
@@ -1464,11 +1477,24 @@ function Start-IbisProcessingRunspace {
 
         # Let Ibis stop an external tool mid-run instead of only between modules.
         Set-IbisProcessCancellationCheck -ScriptBlock { (Get-IbisProcessingControlState) -eq 'CancelRequested' }
+        $confirmSpace = $null
+        if ($SpacePrompt) {
+            $confirmSpace = {
+                param($Check)
+                $SpacePrompt.Message = $Check.Message
+                while (-not $SpacePrompt.Decision) {
+                    if (Test-IbisProcessCancellationRequested) { return $false }
+                    Start-Sleep -Milliseconds 200
+                }
+                return ($SpacePrompt.Decision -eq 'Continue')
+            }.GetNewClosure()
+        }
 
         $currentOutputRoot = $OutputRoot
         $currentHostname = $Hostname
         $preserveBlankHostname = [string]::IsNullOrWhiteSpace($Hostname)
         $moduleResults = @()
+        $collectionResult = $null
         $total = $Modules.Count
 
         for ($moduleIndex = 0; $moduleIndex -lt $Modules.Count; $moduleIndex++) {
@@ -1486,6 +1512,7 @@ function Start-IbisProcessingRunspace {
             $snapshotBefore = Get-IbisProcessingSnapshot -RootPath $currentOutputRoot
             $result = $null
             $errorMessage = $null
+            $failureSummaryPath = $null
 
             try {
                 switch ($moduleId) {
@@ -1505,6 +1532,10 @@ function Start-IbisProcessingRunspace {
                     'chainsaw' { $result = Invoke-IbisChainsawEventLogs -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'iis-config' { $result = Invoke-IbisIisConfig -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'iis-logparser' { $result = Invoke-IbisIisLogParser -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
+                    'juntei-persistence' { $result = Invoke-IbisJunteiPersistence @HuntOptions -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -CollectionResult $collectionResult -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
+                    'juntei' { $result = Invoke-IbisJunteiCollection -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -Sigma $JunteiSigma -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
+                    'juntei-timeline' { $result = Invoke-IbisJunteiTimeline -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -SelectedOutputRoot $OutputRoot -Hostname $currentHostname -CollectionResult $collectionResult -ConfirmSpace $confirmSpace -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
+                    'iis-juntei' { $result = Invoke-IbisJunteiIis -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -Sigma $JunteiSigma -CollectionResult $collectionResult -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
                     'ual' { $result = Invoke-IbisUserAccessLogsSum -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'browser-history' { $result = Invoke-IbisBrowsingHistoryView -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'forensic-webhistory' { $result = Invoke-IbisForensicWebHistory -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
@@ -1514,6 +1545,7 @@ function Start-IbisProcessingRunspace {
                 }
 
                 if ($null -ne $result) {
+                    if ($moduleId -eq 'juntei') { $collectionResult = $result }
                     if (-not $preserveBlankHostname -and $result.HostName -and $result.HostName -ne 'Unknown') {
                         $currentHostname = $result.HostName
                     }
@@ -1550,18 +1582,32 @@ function Start-IbisProcessingRunspace {
             }
 
             $snapshotAfter = Get-IbisProcessingSnapshot -RootPath $snapshotBefore.RootPath
-            Write-IbisProcessingFileAudit -Before $snapshotBefore -After $snapshotAfter -Context $moduleName -Index $index -Total $total
+            $changedFiles = @(Write-IbisProcessingFileAudit -Before $snapshotBefore -After $snapshotAfter -Context $moduleName -Index $index -Total $total)
             $moduleResults += [pscustomobject]@{
                 ModuleId = $moduleId
                 ModuleName = $moduleName
                 Result = $result
                 ErrorMessage = $errorMessage
-                    Hostname = $currentHostname
+                Hostname = $currentHostname
+                FailureSummary = $failureSummaryPath
+                ChangedFiles = $changedFiles
                 OutputRoot = $currentOutputRoot
             }
         }
 
         Clear-IbisProcessCancellationCheck
+
+        try {
+            $catalog = (Get-IbisConfig -ProjectRoot $ProjectRoot).modules
+            $indexFiles = Write-IbisResultsIndex -ModuleResults $moduleResults -Modules $catalog -SelectedIds @($Modules.id) -SourceRoot $SourceRoot -HostOutputRoot (Get-IbisHostOutputRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname) -Hostname $currentHostname
+            if ($indexFiles) {
+                $indexStatus = if ($indexFiles.Warning) { 'Warning' } else { 'Info' }
+                Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'ibis' -ToolName 'Ibis' -Stage 'Results index' -Message "Results index: $($indexFiles.HtmlPath) and $($indexFiles.CsvPath) $($indexFiles.Warning)" -Index $total -Total $total -Status $indexStatus
+            }
+        }
+        catch {
+            Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'ibis' -ToolName 'Ibis' -Stage 'Results index' -Message "Could not write this run's index. Use individual module results. $($_.Exception.Message)" -Index $total -Total $total -Status 'Warning'
+        }
 
         if ((Get-IbisProcessingControlState) -eq 'CancelRequested') {
             Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'ibis' -ToolName 'Ibis' -Stage 'Cancelled' -Message 'Processing module run cancelled.' -Index $total -Total $total -Status 'Cancelled'
@@ -1584,8 +1630,12 @@ function Start-IbisProcessingRunspace {
     [void]$powershell.AddArgument($coreModulePath)
     [void]$powershell.AddArgument($ProgressPath)
     [void]$powershell.AddArgument($ControlPath)
+    [void]$powershell.AddArgument($JunteiSigma)
+    [void]$powershell.AddArgument($spacePrompt)
+    [void]$powershell.AddArgument($HuntOptions)
 
     [pscustomobject]@{
+        SpacePrompt = $spacePrompt
         PowerShell = $powershell
         Handle = $powershell.BeginInvoke()
         Started = Get-Date
@@ -1601,6 +1651,70 @@ function Stop-IbisToolInstallRunspace {
     if ($Operation.PowerShell) {
         $Operation.PowerShell.Dispose()
     }
+}
+
+function Show-IbisHuntOptions {
+    param($Owner, [hashtable]$Options)
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = 'Juntei Persistence Hunter'
+    $dialog.ClientSize = New-Object System.Drawing.Size(460, 285)
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MinimizeBox = $false
+    $dialog.MaximizeBox = $false
+    try {
+        $label = New-Object System.Windows.Forms.Label
+        $label.Text = 'Minimum severity'
+        $label.SetBounds(16,18,135,22)
+        $severity = New-Object System.Windows.Forms.ComboBox
+        $severity.DropDownStyle = 'DropDownList'
+        $severity.Items.AddRange(@('info','low','medium','high'))
+        $severity.SelectedItem = $Options.Severity
+        $severity.SetBounds(158,14,125,24)
+        $hint = New-Object System.Windows.Forms.Label
+        $hint.Text = 'Optional YAML profile (replaces bundled allow/block profile)'
+        $hint.SetBounds(16,52,430,20)
+        $path = New-Object System.Windows.Forms.TextBox
+        $path.Text = $Options.ProfilePath
+        $path.SetBounds(16,75,340,24)
+        $browse = New-Object System.Windows.Forms.Button
+        $browse.Text = 'Browse'
+        $browse.SetBounds(364,73,80,24)
+        $browse.Add_Click({
+            $picker = New-Object System.Windows.Forms.OpenFileDialog
+            $picker.Filter = 'YAML profiles|*.yaml;*.yml'
+            try { if ($picker.ShowDialog($dialog) -eq 'OK') { $path.Text = $picker.FileName } }
+            finally { $picker.Dispose() }
+        })
+        $correlate = New-Object System.Windows.Forms.CheckBox
+        $correlate.Text = 'Correlate MFT and event log timestamps'
+        $correlate.Checked = $Options.Correlation
+        $correlate.SetBounds(16,108,420,24)
+        $coverage = New-Object System.Windows.Forms.CheckBox
+        $coverage.Text = 'Generate per-check coverage CSV'
+        $coverage.Checked = $Options.Coverage
+        $coverage.SetBounds(16,136,420,24)
+        $note = New-Object System.Windows.Forms.Label
+        $note.Text = 'Coverage requires a separate hunt. Clear it to reuse compatible findings from a full collection in this run.'
+        $note.SetBounds(16,171,425,58)
+        $ok = New-Object System.Windows.Forms.Button
+        $ok.Text = 'OK'
+        $ok.DialogResult = 'OK'
+        $ok.SetBounds(270,242,82,28)
+        $cancel = New-Object System.Windows.Forms.Button
+        $cancel.Text = 'Cancel'
+        $cancel.DialogResult = 'Cancel'
+        $cancel.SetBounds(362,242,82,28)
+        $dialog.Controls.AddRange(@($label,$severity,$hint,$path,$browse,$correlate,$coverage,$note,$ok,$cancel))
+        $dialog.AcceptButton = $ok
+        $dialog.CancelButton = $cancel
+        if ($dialog.ShowDialog($Owner) -eq 'OK') {
+            $Options.Severity = $severity.SelectedItem
+            $Options.ProfilePath = $path.Text.Trim()
+            $Options.Correlation = $correlate.Checked
+            $Options.Coverage = $coverage.Checked
+        }
+    } finally { $dialog.Dispose() }
 }
 
 function Show-IbisGui {
@@ -2093,7 +2207,7 @@ function Show-IbisGui {
 
     $modulePanel = New-Object System.Windows.Forms.Panel
     $modulePanel.Location = New-Object System.Drawing.Point(10, 18)
-    $modulePanel.Size = New-Object System.Drawing.Size(724, 246)
+    $modulePanel.Size = New-Object System.Drawing.Size(724, 252)
     # A safety net rather than an expectation. The columns are sized to hold
     # every module, but a module added later must not fall off the bottom
     # where nobody can select it.
@@ -2119,12 +2233,15 @@ function Show-IbisGui {
     $moduleBlocks = @()
     foreach ($moduleGroupName in $moduleGroupNames) {
         $members = @($config.modules | Where-Object { (Get-IbisModuleGroupName -Module $_) -eq $moduleGroupName })
-        $moduleBlocks += [pscustomobject]@{ Name = $moduleGroupName; Modules = $members; Rows = ($members.Count + 1) }
+        $rows = $members.Count + 1 + [int]($members.id -contains 'iis-juntei')
+        $moduleBlocks += [pscustomobject]@{ Name = $moduleGroupName; Modules = $members; Rows = $rows }
     }
 
     $moduleColumnCount = 3
     $moduleColumnWidth = 240
-    $moduleRowHeight = 22
+    $moduleRowHeight = 19
+    $huntOptions = @{ Severity='medium'; ProfilePath=''; Coverage=$true; Correlation=$true }
+    $junteiSigmaBox = New-Object System.Windows.Forms.CheckBox
     # Choose the column breaks that make the tallest column as short as
     # possible, rather than filling each column to a quota in turn. Filling in
     # turn leaves whatever will not fit to pile up in the last column, which is
@@ -2157,7 +2274,7 @@ function Show-IbisGui {
             $checkBox.Tag = $module
             $checkBox.Checked = [bool]$module.enabledByDefault
             $checkBox.Location = New-Object System.Drawing.Point((12 + ($moduleColumn * $moduleColumnWidth)), ($moduleRow * $moduleRowHeight))
-            $checkBox.Size = New-Object System.Drawing.Size(($moduleColumnWidth - 20), 20)
+            $checkBox.Size = New-Object System.Drawing.Size(($moduleColumnWidth - 20), $moduleRowHeight)
             $modulePanel.Controls.Add($checkBox)
             $moduleCheckboxes += $checkBox
             $moduleCheckboxById[$module.id] = $checkBox
@@ -2165,6 +2282,25 @@ function Show-IbisGui {
                 $moduleToolTip.SetToolTip($checkBox, [string]$module.hint)
             }
             $moduleRow++
+            if ($module.id -eq 'iis-juntei') {
+                $junteiSigmaBox.Location = New-Object System.Drawing.Point(($checkBox.Left + 14), ($moduleRow * $moduleRowHeight))
+                $junteiSigmaBox.Size = New-Object System.Drawing.Size(205, $moduleRowHeight)
+                $modulePanel.Controls.Add($junteiSigmaBox)
+                $moduleRow++
+            }
+            if ($module.id -eq 'juntei-persistence') {
+                $checkBox.Width = 158
+                $huntButton = New-Object System.Windows.Forms.Button
+                $huntButton.Text = 'Options'
+                $huntButton.AccessibleName = 'Persistence Hunter options'
+                $huntButton.Location = New-Object System.Drawing.Point(($checkBox.Right + 2), $checkBox.Top)
+                $huntButton.Size = New-Object System.Drawing.Size(59, $moduleRowHeight)
+                $moduleToolTip.SetToolTip($huntButton, 'Set severity, profile, timestamp correlation and coverage')
+                $huntButton.Add_Click({ Show-IbisHuntOptions -Owner $form -Options $huntOptions })
+                $huntBox = $checkBox
+                $huntBox.Add_EnabledChanged({ $huntButton.Enabled = $huntBox.Enabled })
+                $modulePanel.Controls.Add($huntButton)
+            }
         }
 
         $moduleRow++
@@ -2181,6 +2317,30 @@ function Show-IbisGui {
     $deselectAllModulesButton.Location = New-Object System.Drawing.Point(124, 272)
     $deselectAllModulesButton.Width = 104
     $moduleGroup.Controls.Add($deselectAllModulesButton)
+
+    $junteiSigmaBox.Text = 'Juntei Sigma (IIS)'
+    $junteiSigmaBox.Checked = $true
+    $junteiSigmaBox.Enabled = $false
+    $moduleToolTip.SetToolTip($junteiSigmaBox, 'Scan IIS requests with bundled web rules including NemesIIS and IIS2Bleed. Clear to parse only.')
+    if ($moduleCheckboxById.ContainsKey('juntei-timeline') -and $moduleCheckboxById.ContainsKey('juntei')) {
+        $collectionBox = $moduleCheckboxById['juntei']
+        $timelineBox = $moduleCheckboxById['juntei-timeline']
+        $syncTimeline = {
+            $timelineBox.Enabled = $collectionBox.Enabled -and $collectionBox.Checked
+            if (-not $collectionBox.Checked) { $timelineBox.Checked = $false }
+        }
+        $collectionBox.Add_CheckedChanged($syncTimeline)
+        & $syncTimeline
+    }
+    $junteiBoxes = @($moduleCheckboxById['iis-juntei'], $moduleCheckboxById['juntei']) | Where-Object { $_ }
+    $syncJunteiSigma = {
+        $junteiSigmaBox.Enabled = @($junteiBoxes | Where-Object { $_.Enabled -and $_.Checked }).Count -gt 0
+    }
+    foreach ($junteiBox in $junteiBoxes) {
+        $junteiBox.Add_CheckedChanged($syncJunteiSigma)
+        $junteiBox.Add_EnabledChanged($syncJunteiSigma)
+        & $syncJunteiSigma
+    }
 
     $runProcessingModulesButton = New-Object System.Windows.Forms.Button
     $runProcessingModulesButton.Text = 'Run Selected Modules'
@@ -2634,6 +2794,7 @@ function Show-IbisGui {
     [void](& $updateDownloadReadiness)
 
     $updateModuleDependencies = {
+        if ($syncTimeline) { & $syncTimeline }
         if ($moduleCheckboxById.ContainsKey('hayabusa') -and $moduleCheckboxById.ContainsKey('takajo')) {
             $moduleCheckboxById['takajo'].Enabled = [bool]$moduleCheckboxById['hayabusa'].Checked
             if (-not $moduleCheckboxById['hayabusa'].Checked) {
@@ -2957,6 +3118,7 @@ function Show-IbisGui {
     })
 
     $toolList.Add_SelectedIndexChanged({
+        $reinstallSelectedToolButton.Text = if ($toolList.SelectedItems.Count -eq 1 -and $toolList.SelectedItems[0].Tag.Id -eq 'juntei') { 'Update Juntei and bundled rules' } else { 'Reinstall Selected' }
         $reinstallSelectedToolButton.Enabled = ($toolList.SelectedItems.Count -eq 1 -and $null -eq $downloadState.Operation)
     })
 
@@ -3521,6 +3683,23 @@ function Show-IbisGui {
 
         & $appendProcessingProgress
 
+        $prompt = $processingState.Operation.SpacePrompt
+        if ($prompt.Message -and -not $prompt.Decision -and -not $processingState.CancelRequested) {
+            # Stop nested timer ticks while the modal question is open.
+            $processingPollTimer.Stop()
+            try {
+                $message = $prompt.Message + [Environment]::NewLine + [Environment]::NewLine +
+                    'Available space is low or unknown. Continue sorting? Choose No to skip only the timeline and keep the parsed tables.'
+                $answer = [System.Windows.Forms.MessageBox]::Show($form, $message, 'Juntei timeline disk space', 'YesNo', 'Warning', 'Button2')
+                if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { $prompt.Decision = 'Continue' }
+            }
+            finally {
+                if (-not $prompt.Decision) { $prompt.Decision = 'Skip' }
+                $processingPollTimer.Start()
+            }
+            Write-IbisGuiLogFileLine -LogFilePath $sessionLogPath -Message "Timeline space decision: $($prompt.Decision)"
+        }
+
         if (-not $processingState.Operation.Handle.IsCompleted) {
             $elapsed = [int]((Get-Date) - $processingState.Operation.Started).TotalSeconds
             if ([string]::IsNullOrWhiteSpace($runProgressLabel.Text) -or $runProgressLabel.Text -eq 'Processing modules running') {
@@ -3613,6 +3792,7 @@ function Show-IbisGui {
             foreach ($checkBox in $moduleCheckboxes) {
                 $checkBox.Enabled = $true
             }
+            if ($syncTimeline) { & $syncTimeline }
             if ($moduleCheckboxById.ContainsKey('hayabusa') -and $moduleCheckboxById.ContainsKey('takajo')) {
                 $moduleCheckboxById['takajo'].Enabled = [bool]$moduleCheckboxById['hayabusa'].Checked
                 if (-not $moduleCheckboxById['hayabusa'].Checked) {
@@ -3790,6 +3970,14 @@ function Show-IbisGui {
             return
         }
 
+        if ($implementedProcessingModules.id -contains 'juntei') {
+            $notice = "Full Juntei parsing may produce large, sensitive account, email, browser and screen records. Protect the output folder. IIS Sigma enabled: $($junteiSigmaBox.Checked). Continue?"
+            if ($implementedProcessingModules.id -contains 'juntei-timeline') {
+                $notice = "Sorting the timeline requires additional temporary disk space under Juntei\_Working. " + $notice
+            }
+            if ([System.Windows.Forms.MessageBox]::Show($notice, 'Juntei full collection', 'YesNo', 'Warning') -ne 'Yes') { return }
+        }
+
         foreach ($checkBox in $moduleCheckboxes) {
             $checkBox.Enabled = $false
         }
@@ -3831,7 +4019,7 @@ function Show-IbisGui {
                 -OutputRoot $outputTextBox.Text `
                 -Hostname $hostTextBox.Text `
                 -ProgressPath $processingState.ProgressPath `
-                -ControlPath $processingState.ControlPath
+                -ControlPath $processingState.ControlPath -JunteiSigma $junteiSigmaBox.Checked -PromptForTimelineSpace -HuntOptions $huntOptions
             $processingPollTimer.Start()
         }
         catch {

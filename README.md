@@ -8,7 +8,7 @@ Licensed under the Apache License, Version 2.0. Provided AS IS, without warranti
 
 ## Status
 
-Current version: `v0.8.1`
+Current version: `v0.8.7`
 
 Ibis is pre-1.0 beta software. The current version and default settings are stored in `config.json`, and notable changes are recorded in `CHANGELOG.md`.
 
@@ -138,6 +138,10 @@ Ibis uses hidden-aware file and directory discovery where it enumerates artefact
 
 ## Output Layout
 
+Start with **HOSTNAME-Results.html** in the host folder. Search for a filename, tool or computer, or choose a topic and status. The **IIS web activity** topic brings together site configuration, Log Parser output, Juntei requests and alerts when selected. **HOSTNAME-Results.csv** contains the same entries with paths relative to the host folder. Move the whole folder to preserve links.
+
+The index uses this run's module results, file audit and Juntei tasks. For tools without a file list, the module link may open a directory containing older files. Consult the module log to check coverage. Skipped, failed and unselected modules do not link to previous results. A run without output leaves any earlier index untouched. Check the timestamp and Run log. Ibis uses a different filename if the usual names contain unrelated files.
+
 Outputs are grouped by hostname when a hostname is supplied:
 
 ```text
@@ -173,6 +177,7 @@ IIS results sit beneath one parent folder too:
 ```text
 C:\Export\HOSTNAME\IIS\Config\
 C:\Export\HOSTNAME\IIS\LogParser\
+C:\Export\HOSTNAME\IIS\Juntei\Sites\
 ```
 
 If the selected output path is already the host folder, Ibis avoids creating duplicate paths such as `HOSTNAME\HOSTNAME`. If the hostname field is blank, Ibis writes directly under the selected output folder and omits the hostname prefix from output filenames.
@@ -292,6 +297,52 @@ Copies IIS configuration into `IIS\Config`, keeping each file's original folder 
 
 It also writes `HOSTNAME-IIS-Sites.csv`, with one row per log service: the service folder name (`W3SVC1`, `FTPSVC3`), site id and name, bindings, web root, log format and log folder, and whether the web root and log folder are in this evidence. A site that logs to another drive (for example `D:\IISLogs`) or a share is named in a warning, so you know to collect that volume. Ibis also warns when `applicationHost.config` holds stored credentials. The summary JSON records a SHA-256 for every copied file. Ibis reads the XML with DTD processing turned off. No external tool is used.
 
+### Juntei (full collection)
+
+Under **Cross-artefact analysis**, select **Juntei (full collection)** to run `auto-parse` against the selected source. All Juntei modules start unchecked. Full parsing can take time and produce sensitive account, mail, browser and screen records. Protect the output directory. The **Juntei Sigma** switch applies to IIS requests in both parsing modules.
+
+Choose a mounted Windows volume or an exported collection such as KAPE or Velociraptor. Juntei looks for a Windows folder containing System32, Prefetch or AppCompat within ten levels. Use the separate IIS module for web-only exports. The full pass reads the original collection independently of Ibis's hive preparation. It does not need the other Ibis parsers.
+
+Open the HTML file in `Juntei\Parsed` for tables and parser logs grouped by computer and category. The filename includes a run identifier. Native CSVs, UTC timestamps, `manifest.json` and `manifest.csv` stay together. Compare the reported host and evidence path before relating the results to another tool. Keep the computer subdirectories intact even when a name matches the outer Ibis hostname.
+
+If both modules are selected, Ibis compares the current collection's IIS request paths, original line numbers and counts with the W3C logs. It links to the collection index for covered services. A missing rotation, repeated or out-of-order source line, unknown CSV layout or uncertain identity triggers separate site processing. Use the site results in that case and avoid adding counts from both passes.
+
+When Juntei reports malformed rows, Ibis marks coverage as partial and keeps the usable tables. Check the parser log and original W3C lines. A zero match count covers only the parsed requests.
+
+Failed or cancelled collection runs remain in `Juntei\_Working\<run id>`. If a failed run has a validated manifest with successful tasks and a reported task failure, open the partial report from the host results index or look for `Juntei-Partial.html` under that run's `Parsed` folder. Review the successful tables and check the failed tasks' parser logs. The collection stays **Failed**. Ibis excludes it from timeline sorting and IIS reuse. A missing artefact does not establish absence of activity.
+
+If you keep an index open in another application during a rerun, check the run log for the current filenames. A lock can cause Ibis to publish a new, uniquely named HTML and CSV pair. Earlier index files under `_Working` are for troubleshooting and their relative links may no longer resolve.
+
+### Juntei sorted timeline
+
+Select **Juntei (full collection)** first, then **Juntei sorted timeline**. Ibis checks this run's collection identity, manifest and executable hash, invokes `super-timeline --sort` and verifies the compressed CSV before publishing `Juntei\Parsed\HOSTNAME-Juntei-SuperTimeline.csv.gz`. Extract the gzip file to read the UTC CSV. Filter on Comp when the collection contains several computers.
+
+Only timed records from the full Juntei pass are eligible. IIS Sigma alerts are included when available. Routine requests, separate site passes and Hayabusa results are excluded. Zero events can be a valid result. The run log gives event and untimed counts when Juntei reports them.
+
+Allow temporary disk space for sorting. Ibis uses `Juntei\_Working` or the selected output root's `_Working` when Juntei 1.3.0 mistakes a matching host folder name for evidence. If the selected output folder itself has the same name as the source, select the parent output folder and retain the hostname. Failed and cancelled sorts leave diagnostics and any partial files in working storage.
+
+Before sorting, Ibis estimates temporary space at ten times the size of the unique successful CSV tables, excluding routine IIS requests, plus 1 GiB. Actual use varies. If space is low or unavailable to check, the GUI offers to continue. The default and unattended behaviour is to skip just the timeline. The timeline JSON summary records the estimate, available space and decision under `SpaceCheck`.
+
+### Juntei Persistence Hunter
+
+Under **Startup and persistence**, select **Juntei Persistence Hunter** to hunt independently of full parsing. **Options** sets the minimum severity (default Medium), optional YAML allow/block profile, timestamp correlation and per-check coverage CSV. Settings apply to this module for the current session. A custom profile replaces Juntei's bundled profile. Leave the field blank to use the bundled profile.
+
+Open **HOSTNAME-PersistenceHunter.html** under `Persistence\Juntei` or follow the link in the host results index. Search all fields, combine severity, ATT&CK and file status filters, and expand a path to inspect provenance, timestamps, hashes and signer details. The findings CSV retains all returned fields. An unavailable signature is not evidence of an unsigned file. A missing or unresolved path can reflect sparse collection.
+
+Coverage and timestamp correlation default to on. Review **HOSTNAME-PersistenceHunter-Coverage.csv** for partial, uncollected or failed checks, even with zero candidates. The full collection lacks this CSV, so coverage requires a separate hunt. With coverage off, default profile and correlation on, Ibis can filter the current complete collection's all-severity tables instead. Reused source paths are relative to each collected host. Standalone results can contain absolute paths. Check the summary under `Persistence\_Working` for the command or reused tables.
+
+### Juntei (IIS access logs)
+
+Use **Setup tools** and **Download Missing Tools** for the Windows x64 build. To refresh its embedded web rules, select Juntei and click **Update Juntei and bundled rules**. This reinstalls the latest release, even if already current. The Hayabusa rules button is separate.
+
+On **Run tools**, select **Juntei (IIS access logs)**. The **Juntei Sigma (IIS)** checkbox directly beneath it controls offline web scanning for both this parser and the full collection. Leave it checked for NemesIIS and IIS2Bleed scanning, or clear it for parsing alone. Requires Juntei 1.3.0 or later. Neither Log Parser nor IIS config copy-out needs to be selected.
+
+Ibis reads the original web logs in each W3SVC service directory together, including rotated logs. Choose the evidence volume, a LogFiles folder containing W3SVC folders or a W3SVC folder itself. Keep different sites separate. Use Log Parser for FTP, SMTP, NNTP and HTTPERR.
+
+Open `IIS\Juntei\Sites\HOSTNAME-Juntei-IIS.html` for links to the native CSVs. Check SourceFile and SourceLine against the original W3C request. A match can be an unsuccessful probe. Review the response and host evidence before drawing conclusions. Missing alerts output does not establish that no requests matched.
+
+Each attempt with eligible logs archives the previous managed Sites folder beneath `IIS\Juntei\_Working\<run id>`. That folder also holds the JSON summary, binary hash, command lines, diagnostics and incomplete output. A skipped run leaves earlier files untouched. Check the current run log.
+
 ### Log Parser (IIS Logs to CSV)
 
 Runs Microsoft Log Parser 2.2 over IIS logs and writes one CSV per service, for example `IIS\LogParser\HOSTNAME-IIS-W3SVC1.csv`. It looks for service folders (`W3SVC`, `FTPSVC`, `SMTPSVC`, and older names such as `MSFTPSVC`) in `inetpub\logs\LogFiles`, in the IIS 6 folder `Windows\System32\LogFiles`, and in any log folder named in `applicationHost.config`, plus `Windows\System32\LogFiles\HTTPERR`.
@@ -349,6 +400,7 @@ Current tool set includes:
 - RegRipper.
 - Hayabusa.
 - Takajo.
+- [Juntei](https://github.com/Yamato-Security/juntei/releases/latest).
 - Chainsaw.
 - DuckDB CLI.
 - NirSoft BrowsingHistoryView.
@@ -437,7 +489,9 @@ Windows PowerShell 5.1:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-Location 'C:\Tools\Ibis'; Import-Module .\modules\Ibis.Core.psm1 -Force; Import-Module .\modules\Ibis.Gui.psm1 -Force; Invoke-Pester -Path .\tests -PassThru | Select-Object TotalCount, PassedCount, FailedCount"
 ```
 
-As of `v0.8.1`, both test runs pass with `344` tests.
+As of `v0.8.7`, both test runs pass with `386` tests.
+
+The Juntei Pester tests use synthetic service folders and simulated tool responses. For an offline check with an installed Juntei, run `.\tests\manual\Verify-Juntei.ps1 -ToolsRoot C:\DFIR\Tools`. It creates synthetic files under TestResults, checks both Sigma settings, verifies result links and source hashes, and retains its output for inspection.
 
 `tests\manual` holds slower whole-module checks that are run by hand rather than as part of the Pester suite. `Verify-ParseUsbContainment.ps1` proves the ParseUSBs module cannot alter source evidence: it builds a synthetic read-only evidence tree, substitutes a stand-in parser that records its command line, runs the module, and compares a SHA-256 and last-write snapshot of the source tree taken before and after. It needs Windows PowerShell 5.1 and no real tools, evidence, or network access.
 

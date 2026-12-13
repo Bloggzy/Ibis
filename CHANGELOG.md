@@ -4,6 +4,40 @@ All notable Ibis changes are recorded here.
 
 Ibis uses pre-1.0 semantic-style versioning while it is still in beta. Patch releases such as `v0.5.1` are intended for incremental project changes and small feature additions.
 
+## v0.8.7 - 2026-12-13
+
+- Added optional Juntei Persistence Hunter with severity, YAML profile, correlation and coverage options, a searchable offline HTML report and CSV exports under `Persistence\Juntei`. Compatible full-pass results can be reused when per-check coverage is disabled.
+- Moved the shared IIS Sigma checkbox beneath the Juntei IIS parser in the module list.
+- A missing Juntei, or one that fails the IIS option check, now leaves the earlier `Juntei\Parsed` or `IIS\Juntei\Sites` results in place. Before, Ibis moved them to `_Working` first and then failed.
+
+## v0.8.6 - 2026-12-13
+
+- Failed Juntei collections with a validated manifest and successful tasks now expose those tables in the results index and a partial report under `_Working`. Failed tasks link to available diagnostics. Incomplete collections remain ineligible for timeline sorting and IIS reuse.
+- Checks available working space before a Juntei sort. Low or unknown space defaults to skipping the timeline. Analysts can continue from the GUI and review the estimate and decision in the timeline summary.
+
+## v0.8.5 - 2026-12-13
+
+- Juntei full collection now reports partial IIS coverage when its native log says malformed rows were skipped. The run summary and indexes keep the warning alongside usable tables.
+- Reconciles IIS requests by original filename and line number. A streaming reader handles large tables and rejects duplicate, missing or reordered references before reusing a site.
+- Retries transient Juntei output folder locks. If a results index is locked during replacement, Ibis attempts to restore the original pair and writes the current results under fresh names listed in the run log.
+
+## v0.8.4 - 2026-12-13
+
+- Added searchable offline HTML and CSV indexes under the host root. Topic and status filters bring current Ibis tool results together with Juntei tables and diagnostic links.
+- Added an optional sorted Juntei timeline gated on this run's full collection. The compressed UTC CSV includes available IIS alerts and omits routine web requests. Ibis checks the collection identity, executable and output before publication.
+- Extended the offline smoke check to cover cross-tool navigation, reruns, empty timelines and chronological alert sorting.
+
+## v0.8.3 - 2026-12-13
+
+- Added optional Juntei full collection parsing with an offline HTML index, per-computer CSVs, version 2 manifest checks and task-level reporting. Incomplete output remains under `_Working`.
+- Shared the IIS Sigma setting across both Juntei modules. The IIS module reuses verified current-run results and processes uncovered services independently. Direct runs now capture Juntei's version, request count and rule matches when available.
+- Added an offline Windows smoke check using synthetic W3C and PowerShell history files.
+
+## v0.8.2 - 2026-12-13
+
+- Added Juntei to Setup tools. Selecting Juntei offers a reinstall of the latest Windows x64 release and its bundled Sigma rules.
+- Added optional Juntei IIS processing with a separate Sigma checkbox. Ibis checks the installed command, runs each web service separately and links completed tables from an offline index in `IIS\Juntei\Sites`. Previous results, diagnostics and partial output stay under `_Working`.
+
 ## v0.8.1 - 2026-12-12
 
 - When the IIS log columns change and Log Parser writes a `-part2` CSV, Ibis now also writes `HOSTNAME-IIS-<Service>-Parts-Explained.txt` beside the CSVs. It says why there is more than one CSV and that no row is in two of them. For each part it gives the CSV name, the row count from the logs and from Log Parser, the log file and line where that set of columns first appears, and the columns, with what was added or removed compared with part 1. It also says why the change can matter: the IIS logging settings were changed. Before, the only explanation was in the run log and the summary JSON. The service message in the run log names the note.

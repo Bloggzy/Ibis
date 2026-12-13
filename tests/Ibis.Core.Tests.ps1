@@ -6,7 +6,7 @@ Describe 'Ibis core configuration' {
     It 'loads the main configuration' {
         $config = Get-IbisConfig -ProjectRoot $projectRoot
         $config.name | Should Be 'Ibis'
-        $config.version | Should Be '0.8.1'
+        $config.version | Should Be '0.8.7'
     }
 
     It 'records release history in the changelog' {
@@ -55,11 +55,11 @@ Describe 'Ibis core configuration' {
         ($tools.Count -gt 0) | Should Be $true
     }
 
-    It 'enables processing modules by default now that initial testing is complete' {
+    It 'keeps established modules enabled and the new Juntei pass opt-in' {
         $config = Get-IbisConfig -ProjectRoot $projectRoot
         $disabledByDefault = @($config.modules | Where-Object { $_.enabledByDefault -ne $true })
 
-        $disabledByDefault.Count | Should Be 0
+        ($disabledByDefault.id -join ',') | Should Be 'juntei,juntei-timeline,juntei-persistence,iis-juntei'
     }
 
     It 'provides GUI hover hints for processing modules' {
@@ -448,7 +448,7 @@ Describe 'Ibis tool download metadata' {
         $tools = @(Get-IbisToolDefinition -ProjectRoot $projectRoot -Config $config)
         $latestReleaseTools = @($tools | Where-Object { $_.downloadUrl -eq 'latest-release' })
 
-        $latestReleaseTools.Count | Should Be 6
+        $latestReleaseTools.Count | Should Be 7
         foreach ($tool in $latestReleaseTools) {
             [string]::IsNullOrWhiteSpace($tool.githubRepo) | Should Be $false
             [string]::IsNullOrWhiteSpace($tool.assetPattern) | Should Be $false
@@ -1145,7 +1145,8 @@ Describe 'Ibis module column layout' {
 
         $blockRows = @()
         foreach ($group in (@($config.modules | ForEach-Object { Get-IbisModuleGroupName -Module $_ }) | Select-Object -Unique)) {
-            $blockRows += (@($config.modules | Where-Object { (Get-IbisModuleGroupName -Module $_) -eq $group }).Count + 1)
+            $members = @($config.modules | Where-Object { (Get-IbisModuleGroupName -Module $_) -eq $group })
+            $blockRows += $members.Count + 1 + [int]($members.id -contains 'iis-juntei')
         }
 
         $assignment = @(Split-IbisModuleBlockColumn -BlockRows $blockRows -ColumnCount $columnCount)
@@ -5209,7 +5210,7 @@ Describe 'Ibis IIS log discovery and Log Parser planning' {
         $config = Get-IbisConfig -ProjectRoot $projectRoot
         $ids = @($config.modules | Where-Object { (Get-IbisModuleGroupName -Module $_) -eq 'IIS logs' } | ForEach-Object { $_.id })
 
-        $ids -join ',' | Should Be 'iis-config,iis-logparser'
+        $ids -join ',' | Should Be 'iis-config,iis-logparser,iis-juntei'
     }
 }
 
