@@ -133,7 +133,7 @@
       "name": "Juntei (full collection)",
       "group": "Cross-artefact analysis",
       "hint": "Discover Windows systems and parse collected artefacts into CSV by computer and category. Can produce large, sensitive results. Juntei Sigma applies to IIS only.",
-      "caution": "Slow and large. Juntei parses everything below the selected folder, including $MFT and the USN journal from a Velociraptor uploads\\ntfs folder. Expect a long run and many GB of output. The sorted timeline needs about ten times the table size in free space.",
+      "caution": "Slow and large. Juntei parses everything below the selected folder, including $MFT and the USN journal from a Velociraptor uploads\\ntfs folder. Expect a long run and many GB of output.",
       "enabledByDefault": false,
       "status": "implemented"
     },
@@ -142,6 +142,7 @@
       "name": "Juntei sorted timeline",
       "group": "Cross-artefact analysis",
       "hint": "Sort this run's full Juntei collection by UTC time into a compressed CSV. Includes IIS alerts, omits routine requests and needs extra working space.",
+      "caution": "Slow and needs a lot of free disk space. The sort writes temporary files of about eight times the size of the parsed tables: in a test, 1.2 GB of tables needed 9 GB and took about 2.5 minutes. Ibis checks the free space before it starts.",
       "enabledByDefault": false,
       "status": "implemented"
     },

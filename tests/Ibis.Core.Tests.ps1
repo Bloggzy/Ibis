@@ -5435,6 +5435,14 @@ Describe 'Ibis module cautions' {
         $display.ToolTip | Should Match ([regex]::Escape([string]$module.hint))
     }
 
+    It 'marks the Juntei sorted timeline for its time and temporary disk space' {
+        $config = Get-IbisConfig -ProjectRoot $projectRoot
+        $display = Get-IbisModuleDisplay -Module ($config.modules | Where-Object { $_.id -eq 'juntei-timeline' })
+        $display.HasCaution | Should Be $true
+        $display.Text | Should Be ("Juntei sorted timeline " + [string][char]0x26A0)
+        $display.ToolTip | Should Match 'free disk space'
+    }
+
     It 'leaves a module without a caution unchanged' {
         $display = Get-IbisModuleDisplay -Module ([pscustomobject]@{ name = 'Prefetch'; hint = 'Runs PECmd.' })
         $display.HasCaution | Should Be $false
