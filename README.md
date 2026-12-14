@@ -95,7 +95,7 @@ Typical workflow:
 2. Let Ibis check installed tools automatically, then use `Download Missing Tools` or `Guidance` as needed.
 3. If running as Administrator, check/add Defender exclusions for tools that commonly trigger false positives.
 4. Open the `Run tools` tab.
-5. Select the evidence source root, for example a mounted Windows volume root or a triage folder containing `Windows` and `Users`.
+5. Select the evidence source root, for example a mounted Windows volume root or a triage folder containing `Windows` and `Users`. You can also select the collection folder above it. Ibis then finds the root inside, as described under Evidence Sources.
 6. Select an output folder.
 7. Extract the hostname from the offline SYSTEM hive or enter a hostname manually.
 8. Select processing modules, or use Select All/Deselect All.
@@ -132,13 +132,22 @@ Ibis expects the source root to resemble the root of a Windows volume or a prese
 
 Velociraptor collections are also supported where artefacts are stored below uploaded paths such as `uploads\auto\C%3A` and NTFS special files below `uploads\ntfs\%5C%5C.%5CC%3A`.
 
+You do not have to select the exact system root. When you run modules, check the evidence or extract the hostname, Ibis checks the selected folder first. If it is not a system root, Ibis looks up to six folders below it for a folder that holds `Windows` with `System32`, `Prefetch` or `appcompat`. It includes hidden folders and does not follow junctions or symbolic links. The Run log says which folder Ibis uses. Your selected path is not changed.
+
+- A Velociraptor collection: Ibis uses `uploads\auto\C%3A` and still finds `$MFT` and `$J` in `uploads\ntfs\%5C%5C.%5CC%3A`. When both upload folders hold Windows files, they count as one collection, and Ibis uses the fuller one.
+- A KAPE export: Ibis uses the drive folder, for example `KAPE\C`.
+- More than one collection, for example a folder of several hosts: Ibis does not guess. It lists the roots it found and does not start. Select one of them.
+- No root found: modules look in the selected folder only, as before, and the Run log says so.
+
+The Juntei modules read the selected folder, because Juntei does its own search and also reads the `uploads\ntfs` files.
+
 Missing artefacts are normal. Ibis usually records those modules as `Skipped` rather than treating the whole run as failed.
 
 Ibis uses hidden-aware file and directory discovery where it enumerates artefacts, because hidden files and folders can be relevant to forensic analysis.
 
 ## Output Layout
 
-Start with **HOSTNAME-Results.html** in the host folder. Search for a filename, tool or computer, or choose a topic and status. The **IIS web activity** topic brings together site configuration, Log Parser output, Juntei requests and alerts when selected. **HOSTNAME-Results.csv** contains the same entries with paths relative to the host folder. Move the whole folder to preserve links.
+Start with **HOSTNAME-Ibis-Results.html** in the host folder. It lists every module in the run, not only Juntei. Search for a filename, tool or computer, or choose a topic and status. The **IIS web activity** topic brings together site configuration, Log Parser output, Juntei requests and alerts when selected. **HOSTNAME-Ibis-Results.csv** contains the same entries with paths relative to the host folder. Move the whole folder to preserve links.
 
 The index uses this run's module results, file audit and Juntei tasks. For tools without a file list, the module link may open a directory containing older files. Consult the module log to check coverage. Skipped, failed and unselected modules do not link to previous results. A run without output leaves any earlier index untouched. Check the timestamp and Run log. Ibis uses a different filename if the usual names contain unrelated files.
 
@@ -325,7 +334,7 @@ Before sorting, Ibis estimates temporary space at ten times the size of the uniq
 
 ### Juntei Persistence Hunter
 
-Under **Startup and persistence**, select **Juntei Persistence Hunter** to hunt independently of full parsing. **Options** sets the minimum severity (default Medium), optional YAML allow/block profile, timestamp correlation and per-check coverage CSV. Settings apply to this module for the current session. A custom profile replaces Juntei's bundled profile. Leave the field blank to use the bundled profile.
+Under **Startup and persistence**, select **Juntei Persistence Hunter** to hunt independently of full parsing. **Options** sets the minimum severity (default Medium), optional YAML allow/block profile, timestamp correlation and per-check coverage CSV. Settings apply to this module for the current session. They apply only to the report under `Persistence\Juntei`. The full collection runs its own hunt and keeps every severity in `Juntei\Parsed\<computer>\Persistence\PersistenceHunter.csv`, so low and info findings there are expected. A custom profile replaces Juntei's bundled profile. Leave the field blank to use the bundled profile.
 
 Open **HOSTNAME-PersistenceHunter.html** under `Persistence\Juntei` or follow the link in the host results index. Search all fields, combine severity, ATT&CK and file status filters, and expand a path to inspect provenance, timestamps, hashes and signer details. The findings CSV retains all returned fields. An unavailable signature is not evidence of an unsigned file. A missing or unresolved path can reflect sparse collection.
 
@@ -489,7 +498,7 @@ Windows PowerShell 5.1:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-Location 'C:\Tools\Ibis'; Import-Module .\modules\Ibis.Core.psm1 -Force; Import-Module .\modules\Ibis.Gui.psm1 -Force; Invoke-Pester -Path .\tests -PassThru | Select-Object TotalCount, PassedCount, FailedCount"
 ```
 
-As of `v0.8.7`, both test runs pass with `386` tests.
+As of `v0.8.7`, both test runs pass with `395` tests.
 
 The Juntei Pester tests use synthetic service folders and simulated tool responses. For an offline check with an installed Juntei, run `.\tests\manual\Verify-Juntei.ps1 -ToolsRoot C:\DFIR\Tools`. It creates synthetic files under TestResults, checks both Sigma settings, verifies result links and source hashes, and retains its output for inspection.
 

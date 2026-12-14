@@ -513,7 +513,7 @@ Describe 'Host results index' {
 
     It 'encodes portable links and regenerates only from this run' {
         $index = Write-IbisResultsIndex @indexArgs
-        $index.HtmlPath | Should Be "$hostRoot\Results.html"
+        $index.HtmlPath | Should Be "$hostRoot\Ibis-Results.html"
         $html = Get-Content -LiteralPath $index.HtmlPath -Raw
         $html | Should Match 'prefetch%20%231%20%26%202.csv'
         $html | Should Match 'PECmd &lt;example&gt;'
@@ -542,10 +542,10 @@ Describe 'Host results index' {
     }
 
     It 'avoids unrelated documents and neutralises spreadsheet formulas' {
-        Set-Content -LiteralPath "$hostRoot\Results.csv" -Value 'analyst data'
+        Set-Content -LiteralPath "$hostRoot\Ibis-Results.csv" -Value 'analyst data'
         $entry.ModuleName = '=test'
         $index = Write-IbisResultsIndex @indexArgs
-        (Get-Content -LiteralPath "$hostRoot\Results.csv") | Should Be 'analyst data'
+        (Get-Content -LiteralPath "$hostRoot\Ibis-Results.csv") | Should Be 'analyst data'
         @(Import-Csv -LiteralPath $index.CsvPath)[0].Tool | Should Be "'=test"
     }
 
@@ -567,7 +567,7 @@ Describe 'Host results index' {
     It 'does not create an index for skipped work or link outside the output' {
         $entry.Result.Status = 'Skipped'
         Write-IbisResultsIndex @indexArgs | Should BeNullOrEmpty
-        Test-Path "$hostRoot\Results.html" | Should Be $false
+        Test-Path "$hostRoot\Ibis-Results.html" | Should Be $false
         $entry.Result.Status = 'Completed'
         $entry.ChangedFiles = @("$TestDrive\outside.csv")
         Set-Content -LiteralPath "$TestDrive\outside.csv" -Value 'unrelated'

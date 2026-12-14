@@ -9,6 +9,11 @@ Ibis uses pre-1.0 semantic-style versioning while it is still in beta. Patch rel
 - Added optional Juntei Persistence Hunter with severity, YAML profile, correlation and coverage options, a searchable offline HTML report and CSV exports under `Persistence\Juntei`. Compatible full-pass results can be reused when per-check coverage is disabled.
 - Moved the shared IIS Sigma checkbox beneath the Juntei IIS parser in the module list.
 - A missing Juntei, or one that fails the IIS option check, now leaves the earlier `Juntei\Parsed` or `IIS\Juntei\Sites` results in place. Before, Ibis moved them to `_Working` first and then failed.
+- Setup tools no longer freezes for 10 to 20 seconds after a tool install. The session log now records the changed tool files in one write instead of opening the log once per file. With about 17,000 new files this took 15 seconds and now takes under one second.
+- Setup tools now says what it is doing while it checks the installed tools and records file changes, and shows a wait cursor. Before, the window stopped responding with no message.
+- The evidence source no longer has to be the exact system root. Ibis looks below the selected folder for a Windows system root, for example `uploads\auto\C%3A` in a Velociraptor collection or `KAPE\C` in a KAPE export, and the Run log says which folder it uses. If it finds roots from more than one collection, it lists them and does not start. NTFS metadata is still found in `uploads\ntfs`. The Juntei modules read the selected folder.
+- Renamed the run index to `HOSTNAME-Ibis-Results.html` and `HOSTNAME-Ibis-Results.csv`, so it is clear that it lists every module in the run, not one tool's results. An older `HOSTNAME-Results` pair stays where it is.
+- The Persistence Hunter Options window and the README now say that the options apply only to the `Persistence\Juntei` report. The full collection's Persistence Hunter table keeps every severity.
 
 ## v0.8.6 - 2026-12-13
 

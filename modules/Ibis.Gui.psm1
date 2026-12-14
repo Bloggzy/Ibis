@@ -90,8 +90,11 @@ function Write-IbisGuiLogFileLine {
     param(
         [string]$LogFilePath,
 
+        # Several messages are written with one file open. A tool install can
+        # log tens of thousands of file changes; opening the log once per line
+        # froze the window for 15 seconds.
         [Parameter(Mandatory = $true)]
-        [string]$Message,
+        [string[]]$Message,
 
         [string]$Level = 'INFO'
     )
@@ -102,8 +105,9 @@ function Write-IbisGuiLogFileLine {
 
     try {
         $timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        $line = '{0} [{1}] {2}' -f $timestamp, $Level.ToUpperInvariant(), $Message
-        Add-Content -LiteralPath $LogFilePath -Value $line -Encoding UTF8
+        $prefix = '{0} [{1}] ' -f $timestamp, $Level.ToUpperInvariant()
+        $lines = foreach ($item in $Message) { $prefix + $item }
+        Add-Content -LiteralPath $LogFilePath -Value $lines -Encoding UTF8
     }
     catch {
     }
@@ -661,17 +665,12 @@ function Add-IbisFileSystemChangeLog {
         }
     }
 
-    Write-IbisGuiLogFileLine -LogFilePath $LogFilePath -Message "File audit for ${Context}: $($created.Count) created, $($updated.Count) updated, $($removed.Count) removed."
-
-    foreach ($item in @($created | Sort-Object Path)) {
-        Write-IbisGuiLogFileLine -LogFilePath $LogFilePath -Message "$($item.Type) created: $($item.Path)"
-    }
-    foreach ($item in @($updated | Sort-Object Path)) {
-        Write-IbisGuiLogFileLine -LogFilePath $LogFilePath -Message "$($item.Type) updated: $($item.Path)"
-    }
-    foreach ($item in @($removed | Sort-Object Path)) {
-        Write-IbisGuiLogFileLine -LogFilePath $LogFilePath -Message "$($item.Type) removed: $($item.Path)"
-    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("File audit for ${Context}: $($created.Count) created, $($updated.Count) updated, $($removed.Count) removed.")
+    foreach ($item in @($created | Sort-Object Path)) { $lines.Add("$($item.Type) created: $($item.Path)") }
+    foreach ($item in @($updated | Sort-Object Path)) { $lines.Add("$($item.Type) updated: $($item.Path)") }
+    foreach ($item in @($removed | Sort-Object Path)) { $lines.Add("$($item.Type) removed: $($item.Path)") }
+    Write-IbisGuiLogFileLine -LogFilePath $LogFilePath -Message $lines.ToArray()
 }
 
 function Get-IbisFileMoveHint {
@@ -1088,9 +1087,15 @@ function Start-IbisProcessingRunspace {
         [string]$ControlPath,
         [bool]$JunteiSigma = $true,
         [switch]$PromptForTimelineSpace,
-        [hashtable]$HuntOptions = @{}
+        [hashtable]$HuntOptions = @{},
+
+        # The folder the analyst chose. SourceRoot can be a Windows system root
+        # found beneath it. Juntei does its own discovery, including the
+        # Velociraptor ntfs uploads, so it reads the chosen folder.
+        [string]$SelectedSourceRoot
     )
 
+    if ([string]::IsNullOrWhiteSpace($SelectedSourceRoot)) { $SelectedSourceRoot = $SourceRoot }
     $spacePrompt = if ($PromptForTimelineSpace) { [hashtable]::Synchronized(@{ Message = ''; Decision = '' }) }
     $coreModulePath = Join-Path $ProjectRoot 'modules\Ibis.Core.psm1'
     $scriptBlock = {
@@ -1107,7 +1112,8 @@ function Start-IbisProcessingRunspace {
             [string]$ControlPath,
             [bool]$JunteiSigma,
             [hashtable]$SpacePrompt,
-            [hashtable]$HuntOptions
+            [hashtable]$HuntOptions,
+            [string]$SelectedSourceRoot
         )
 
         $ErrorActionPreference = 'Stop'
@@ -1532,10 +1538,10 @@ function Start-IbisProcessingRunspace {
                     'chainsaw' { $result = Invoke-IbisChainsawEventLogs -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'iis-config' { $result = Invoke-IbisIisConfig -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'iis-logparser' { $result = Invoke-IbisIisLogParser -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
-                    'juntei-persistence' { $result = Invoke-IbisJunteiPersistence @HuntOptions -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -CollectionResult $collectionResult -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
-                    'juntei' { $result = Invoke-IbisJunteiCollection -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -Sigma $JunteiSigma -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
-                    'juntei-timeline' { $result = Invoke-IbisJunteiTimeline -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -SelectedOutputRoot $OutputRoot -Hostname $currentHostname -CollectionResult $collectionResult -ConfirmSpace $confirmSpace -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
-                    'iis-juntei' { $result = Invoke-IbisJunteiIis -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -Sigma $JunteiSigma -CollectionResult $collectionResult -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
+                    'juntei-persistence' { $result = Invoke-IbisJunteiPersistence @HuntOptions -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SelectedSourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -CollectionResult $collectionResult -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
+                    'juntei' { $result = Invoke-IbisJunteiCollection -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SelectedSourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -Sigma $JunteiSigma -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
+                    'juntei-timeline' { $result = Invoke-IbisJunteiTimeline -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SelectedSourceRoot -OutputRoot $currentOutputRoot -SelectedOutputRoot $OutputRoot -Hostname $currentHostname -CollectionResult $collectionResult -ConfirmSpace $confirmSpace -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
+                    'iis-juntei' { $result = Invoke-IbisJunteiIis -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname -Sigma $JunteiSigma -CollectionResult $collectionResult -CollectionSourceRoot $SelectedSourceRoot -ProgressPath $ProgressPath -ProgressIndex $index -ProgressTotal $total }
                     'ual' { $result = Invoke-IbisUserAccessLogsSum -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'browser-history' { $result = Invoke-IbisBrowsingHistoryView -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
                     'forensic-webhistory' { $result = Invoke-IbisForensicWebHistory -ToolsRoot $ToolsRoot -ToolDefinitions $ToolDefinitions -SourceRoot $SourceRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname }
@@ -1599,7 +1605,7 @@ function Start-IbisProcessingRunspace {
 
         try {
             $catalog = (Get-IbisConfig -ProjectRoot $ProjectRoot).modules
-            $indexFiles = Write-IbisResultsIndex -ModuleResults $moduleResults -Modules $catalog -SelectedIds @($Modules.id) -SourceRoot $SourceRoot -HostOutputRoot (Get-IbisHostOutputRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname) -Hostname $currentHostname
+            $indexFiles = Write-IbisResultsIndex -ModuleResults $moduleResults -Modules $catalog -SelectedIds @($Modules.id) -SourceRoot $SelectedSourceRoot -HostOutputRoot (Get-IbisHostOutputRoot -OutputRoot $currentOutputRoot -Hostname $currentHostname) -Hostname $currentHostname
             if ($indexFiles) {
                 $indexStatus = if ($indexFiles.Warning) { 'Warning' } else { 'Info' }
                 Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'ibis' -ToolName 'Ibis' -Stage 'Results index' -Message "Results index: $($indexFiles.HtmlPath) and $($indexFiles.CsvPath) $($indexFiles.Warning)" -Index $total -Total $total -Status $indexStatus
@@ -1633,6 +1639,7 @@ function Start-IbisProcessingRunspace {
     [void]$powershell.AddArgument($JunteiSigma)
     [void]$powershell.AddArgument($spacePrompt)
     [void]$powershell.AddArgument($HuntOptions)
+    [void]$powershell.AddArgument($SelectedSourceRoot)
 
     [pscustomobject]@{
         SpacePrompt = $spacePrompt
@@ -1657,7 +1664,7 @@ function Show-IbisHuntOptions {
     param($Owner, [hashtable]$Options)
     $dialog = New-Object System.Windows.Forms.Form
     $dialog.Text = 'Juntei Persistence Hunter'
-    $dialog.ClientSize = New-Object System.Drawing.Size(460, 285)
+    $dialog.ClientSize = New-Object System.Drawing.Size(460, 330)
     $dialog.StartPosition = 'CenterParent'
     $dialog.FormBorderStyle = 'FixedDialog'
     $dialog.MinimizeBox = $false
@@ -1696,16 +1703,21 @@ function Show-IbisHuntOptions {
         $coverage.SetBounds(16,136,420,24)
         $note = New-Object System.Windows.Forms.Label
         $note.Text = 'Coverage requires a separate hunt. Clear it to reuse compatible findings from a full collection in this run.'
-        $note.SetBounds(16,171,425,58)
+        $note.SetBounds(16,171,425,40)
+        # The full collection runs its own hunt with every severity, and Ibis
+        # does not filter tool output. Say so, so a low finding there is expected.
+        $scope = New-Object System.Windows.Forms.Label
+        $scope.Text = 'These settings apply only to the Persistence\Juntei report. The Persistence Hunter table in the full collection (Juntei\Parsed) always keeps every severity.'
+        $scope.SetBounds(16,216,425,58)
         $ok = New-Object System.Windows.Forms.Button
         $ok.Text = 'OK'
         $ok.DialogResult = 'OK'
-        $ok.SetBounds(270,242,82,28)
+        $ok.SetBounds(270,287,82,28)
         $cancel = New-Object System.Windows.Forms.Button
         $cancel.Text = 'Cancel'
         $cancel.DialogResult = 'Cancel'
-        $cancel.SetBounds(362,242,82,28)
-        $dialog.Controls.AddRange(@($label,$severity,$hint,$path,$browse,$correlate,$coverage,$note,$ok,$cancel))
+        $cancel.SetBounds(362,287,82,28)
+        $dialog.Controls.AddRange(@($label,$severity,$hint,$path,$browse,$correlate,$coverage,$note,$scope,$ok,$cancel))
         $dialog.AcceptButton = $ok
         $dialog.CancelButton = $cancel
         if ($dialog.ShowDialog($Owner) -eq 'OK') {
@@ -2900,6 +2912,44 @@ function Show-IbisGui {
         $true
     }
 
+    # The analyst may select a collection folder rather than the system root
+    # inside it, for example a Velociraptor collection instead of
+    # uploads\auto\C%3A. Find the root beneath it and say which one is used.
+    # Returns $null, after explaining why, when the choice is not safe to make.
+    $resolveEvidenceRoot = {
+        param([string]$ActionName = 'operation')
+
+        $statusLabel.Text = 'Looking for the Windows system root in the selected source...'
+        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+        $form.Refresh()
+        try {
+            $resolved = Resolve-IbisEvidenceRoot -SourceRoot $sourceTextBox.Text
+        }
+        finally {
+            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+        }
+
+        switch ($resolved.Status) {
+            'Ambiguous' {
+                Add-IbisLogLine -LogTextBox $logTextBox -Level 'ERROR' -Message $resolved.Message
+                $statusLabel.Text = 'Select one collection as the evidence source'
+                [System.Windows.Forms.MessageBox]::Show(
+                    "Ibis will not start this ${ActionName} because the selected source holds more than one collection.`r`n`r`n" +
+                    (($resolved.Candidates | ForEach-Object { $_.Path }) -join "`r`n") +
+                    "`r`n`r`nSelect one collection folder, or one of these folders, as the evidence source.",
+                    'More Than One Collection',
+                    'OK',
+                    'Warning'
+                ) | Out-Null
+                return $null
+            }
+            'Found' { Add-IbisLogLine -LogTextBox $logTextBox -Message $resolved.Message }
+            'NotFound' { Add-IbisLogLine -LogTextBox $logTextBox -Level 'WARN' -Message $resolved.Message }
+            default { Write-IbisGuiLogFileLine -LogFilePath $sessionLogPath -Message $resolved.Message }
+        }
+        $resolved
+    }
+
     $saveConfigPaths = {
         param(
             [string]$Reason = 'path update'
@@ -3348,6 +3398,18 @@ function Show-IbisGui {
         [void](& $updateDownloadReadiness)
     })
 
+    # Some setup steps run on the window's own thread and take seconds on a
+    # large tools folder. Say what is happening and paint it before the work
+    # starts, because the window cannot repaint until the step ends.
+    $showSetupBusyStatus = {
+        param([string]$Message)
+
+        $statusLabel.Text = $Message
+        Add-IbisTextBoxDisplayText -TextBox $toolGuidanceTextBox -Text "$Message`r`n" -StripAnsi
+        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+        $form.Refresh()
+    }
+
     $downloadPollTimer.Add_Tick({
         if ($null -eq $downloadState.Operation) {
             $downloadPollTimer.Stop()
@@ -3365,6 +3427,7 @@ function Show-IbisGui {
         }
 
         $downloadPollTimer.Stop()
+        $finalDownloadStatus = $null
         try {
             & $appendDownloadProgress
             $results = @($downloadState.Operation.PowerShell.EndInvoke($downloadState.Operation.Handle))
@@ -3380,18 +3443,20 @@ function Show-IbisGui {
                 Write-IbisGuiLogFileLine -LogFilePath $sessionLogPath -Message $resultMessage
             }
 
+            & $showSetupBusyStatus 'Install finished. Checking the installed tools...'
             $updatedStatuses = @(Test-IbisToolStatus -ToolsRoot $toolsTextBox.Text -ToolDefinitions $toolDefinitions)
             [void](& $fillToolList $updatedStatuses)
 
             $remainingMissing = @($updatedStatuses | Where-Object { -not $_.Present })
-            $statusLabel.Text = "Download complete; $($remainingMissing.Count) tools still missing"
-            Write-IbisGuiLogFileLine -LogFilePath $sessionLogPath -Message $statusLabel.Text
+            $finalDownloadStatus = "Download complete; $($remainingMissing.Count) tools still missing"
+            Write-IbisGuiLogFileLine -LogFilePath $sessionLogPath -Message $finalDownloadStatus
         }
         catch {
             $downloadErrorMessage = "Download/install failed: $($_.Exception.Message)"
             Add-IbisTextBoxDisplayText -TextBox $toolGuidanceTextBox -Text "$downloadErrorMessage`r`n" -StripAnsi
             Write-IbisGuiLogFileLine -LogFilePath $sessionLogPath -Level 'ERROR' -Message $downloadErrorMessage
             $statusLabel.Text = 'Tool download failed'
+            $finalDownloadStatus = $statusLabel.Text
         }
         finally {
             Stop-IbisToolInstallRunspace -Operation $downloadState.Operation
@@ -3403,9 +3468,15 @@ function Show-IbisGui {
                 }
             }
             if ($null -ne $downloadState.FileSnapshot) {
+                & $showSetupBusyStatus 'Recording the changed tool files in the session log...'
                 $afterDownloadSnapshot = Get-IbisFileSystemSnapshot -RootPath $downloadState.FileSnapshot.RootPath
                 Add-IbisFileSystemChangeLog -Before $downloadState.FileSnapshot -After $afterDownloadSnapshot -Context 'tool download/install' -LogFilePath $sessionLogPath
             }
+            if ($finalDownloadStatus) {
+                $statusLabel.Text = $finalDownloadStatus
+                Add-IbisTextBoxDisplayText -TextBox $toolGuidanceTextBox -Text "$finalDownloadStatus`r`n" -StripAnsi
+            }
+            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
             $downloadState.Operation = $null
             $downloadState.ProgressPath = $null
             $downloadState.ProgressLineCount = 0
@@ -3502,9 +3573,11 @@ function Show-IbisGui {
         $toolGuidanceTextBox.Clear()
         Add-IbisTextBoxDisplayText -TextBox $toolGuidanceTextBox -Text "Starting background $actionText for $($targets.Count) tool(s)...`r`n" -StripAnsi
         Add-IbisTextBoxDisplayText -TextBox $toolGuidanceTextBox -Text "The GUI should remain responsive while this runs. Progress will appear here as each tool moves through download, extract, publish, and post-install checks.`r`n" -StripAnsi
-        $statusLabel.Text = if ($forceReinstall) { 'Reinstalling selected tool' } else { 'Downloading missing tools' }
         Write-IbisGuiLogFileLine -LogFilePath $sessionLogPath -Message "Starting background $actionText for $($targets.Count) tool(s) into $($toolsTextBox.Text)."
+        & $showSetupBusyStatus 'Listing the current tool files so the session log can record what changes...'
         $downloadState.FileSnapshot = Get-IbisFileSystemSnapshot -RootPath $toolsTextBox.Text
+        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+        $statusLabel.Text = if ($forceReinstall) { 'Reinstalling selected tool' } else { 'Downloading missing tools' }
 
         try {
             $downloadState.ProgressPath = Join-Path ([System.IO.Path]::GetTempPath()) ('IbisToolInstallProgress-' + [System.Guid]::NewGuid().ToString() + '.jsonl')
@@ -3824,7 +3897,11 @@ function Show-IbisGui {
     })
 
     $checkEvidenceButton.Add_Click({
-        $result = Test-IbisEvidenceRoot -SourceRoot $sourceTextBox.Text
+        $resolved = & $resolveEvidenceRoot -ActionName 'evidence check'
+        if ($null -eq $resolved) {
+            return
+        }
+        $result = Test-IbisEvidenceRoot -SourceRoot $resolved.EvidenceRoot
         Add-IbisLogLine -LogTextBox $logTextBox -Message "Evidence source exists: $($result.Present)"
         Add-IbisLogLine -LogTextBox $logTextBox -Message "Looks like Windows evidence: $($result.LooksLikeWindowsEvidence)"
         $boundaryResult = & $testSourceWriteBoundary
@@ -3898,10 +3975,15 @@ function Show-IbisGui {
                 return
             }
 
+            $resolved = & $resolveEvidenceRoot -ActionName 'hostname extraction'
+            if ($null -eq $resolved) {
+                return
+            }
+
             $result = Invoke-IbisExtractHostName `
                 -ToolsRoot $toolsTextBox.Text `
                 -ToolDefinitions $toolDefinitions `
-                -SourceRoot $sourceTextBox.Text `
+                -SourceRoot $resolved.EvidenceRoot `
                 -OutputRoot $outputTextBox.Text `
                 -Hostname $hostTextBox.Text
 
@@ -3970,6 +4052,11 @@ function Show-IbisGui {
             return
         }
 
+        $resolvedEvidence = & $resolveEvidenceRoot -ActionName 'processing run'
+        if ($null -eq $resolvedEvidence) {
+            return
+        }
+
         if ($implementedProcessingModules.id -contains 'juntei') {
             $notice = "Full Juntei parsing may produce large, sensitive account, email, browser and screen records. Protect the output folder. IIS Sigma enabled: $($junteiSigmaBox.Checked). Continue?"
             if ($implementedProcessingModules.id -contains 'juntei-timeline') {
@@ -4015,7 +4102,8 @@ function Show-IbisGui {
                 -ToolsRoot $toolsTextBox.Text `
                 -ToolDefinitions $toolDefinitions `
                 -Modules $implementedProcessingModules `
-                -SourceRoot $sourceTextBox.Text `
+                -SourceRoot $resolvedEvidence.EvidenceRoot `
+                -SelectedSourceRoot $sourceTextBox.Text `
                 -OutputRoot $outputTextBox.Text `
                 -Hostname $hostTextBox.Text `
                 -ProgressPath $processingState.ProgressPath `

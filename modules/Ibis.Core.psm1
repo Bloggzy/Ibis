@@ -2565,6 +2565,125 @@ function Test-IbisEvidenceRoot {
     }
 }
 
+function Test-IbisSystemRootCandidate {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # A system root holds a Windows folder with at least one of these, the same
+    # test Juntei's auto-parse uses. A triage collection may lack System32.
+    $windows = [System.IO.Path]::Combine($Path, 'Windows')
+    foreach ($name in 'System32', 'Prefetch', 'appcompat') {
+        if (Test-Path -LiteralPath ([System.IO.Path]::Combine($windows, $name)) -PathType Container) { return $true }
+    }
+    $false
+}
+
+function Get-IbisSystemRootScore {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $score = 0
+    foreach ($check in @(
+        @{ RelativePath = 'Windows\System32\config'; Weight = 4 },
+        @{ RelativePath = 'Users'; Weight = 2 },
+        @{ RelativePath = 'Windows\System32\winevt\Logs'; Weight = 1 },
+        @{ RelativePath = 'Windows\Prefetch'; Weight = 1 }
+    )) {
+        if (Test-Path -LiteralPath ([System.IO.Path]::Combine($Path, $check.RelativePath)) -PathType Container) { $score += $check.Weight }
+    }
+    $score
+}
+
+function Resolve-IbisEvidenceRoot {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceRoot,
+
+        # Deep enough for KAPE and Velociraptor layouts such as
+        # <collection>\uploads\auto\C%3A, with room for one or two wrapper folders.
+        [int]$MaxDepth = 6,
+
+        [int]$MaxDirectories = 5000
+    )
+
+    $result = [pscustomobject]@{
+        SelectedRoot = $SourceRoot
+        EvidenceRoot = $SourceRoot
+        Status = 'NotFound'
+        Candidates = @()
+        Message = ''
+    }
+    if ([string]::IsNullOrWhiteSpace($SourceRoot) -or -not (Test-Path -LiteralPath $SourceRoot -PathType Container)) {
+        $result.Message = "Source folder not found: $SourceRoot"
+        return $result
+    }
+    if (Test-IbisSystemRootCandidate -Path $SourceRoot) {
+        $result.Status = 'Direct'
+        $result.Message = "The selected source is a Windows system root: $SourceRoot"
+        return $result
+    }
+
+    # Breadth first, hidden-aware, never through a junction or symbolic link.
+    # Do not search inside a root once found, or inside any Windows folder.
+    $found = New-Object System.Collections.Generic.List[string]
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    $queue.Enqueue(@{ Path = $SourceRoot; Depth = 0 })
+    $visited = 0
+    $truncated = $false
+    while ($queue.Count) {
+        $item = $queue.Dequeue()
+        if ($item.Depth -ge $MaxDepth) { continue }
+        foreach ($child in @(Get-ChildItem -LiteralPath $item.Path -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+            if (++$visited -gt $MaxDirectories) { $truncated = $true; break }
+            if (Test-IbisSystemRootCandidate -Path $child.FullName) {
+                $found.Add($child.FullName)
+                continue
+            }
+            if ($child.Name -ieq 'Windows') { continue }
+            $queue.Enqueue(@{ Path = $child.FullName; Depth = $item.Depth + 1 })
+        }
+        if ($truncated) { break }
+    }
+
+    $candidates = @(foreach ($path in $found) {
+        # Roots inside one Velociraptor uploads folder belong to one collection:
+        # uploads\auto\C%3A and uploads\ntfs\%5C%5C.%5CC%3A are the same host.
+        $collectionMatch = [regex]::Match($path, '^(?<Collection>.*?\\uploads)\\', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $collection = if ($collectionMatch.Success) { $collectionMatch.Groups['Collection'].Value } else { $path }
+        [pscustomobject]@{
+            Path = $path
+            Collection = $collection
+            Score = Get-IbisSystemRootScore -Path $path
+            IsAuto = ($path -match '\\uploads\\auto\\')
+        }
+    })
+    $result.Candidates = @($candidates | Sort-Object @{ Expression = 'Score'; Descending = $true }, @{ Expression = 'IsAuto'; Descending = $true }, @{ Expression = { $_.Path.Length } })
+    $limit = if ($truncated) { " The search stopped after $MaxDirectories folders, so it may be incomplete." } else { '' }
+
+    if (-not $candidates.Count) {
+        $result.Message = "No Windows system root (a Windows folder with System32, Prefetch or appcompat) was found in $SourceRoot or up to $MaxDepth folders below it.$limit Modules will look in the selected folder only."
+        return $result
+    }
+
+    $collections = @($candidates | Select-Object -ExpandProperty Collection -Unique)
+    if ($collections.Count -gt 1) {
+        $result.Status = 'Ambiguous'
+        $result.Message = "The selected source holds Windows system roots from $($collections.Count) collections. Select one of these folders: " + (($result.Candidates | ForEach-Object { $_.Path }) -join '; ') + ".$limit"
+        return $result
+    }
+
+    $result.Status = 'Found'
+    $result.EvidenceRoot = $result.Candidates[0].Path
+    $result.Message = "Using the Windows system root $($result.EvidenceRoot), found under the selected source $SourceRoot."
+    if ($result.Candidates.Count -gt 1) {
+        $others = @($result.Candidates | Select-Object -Skip 1 | ForEach-Object { $_.Path })
+        $result.Message += " The same collection also has: $($others -join '; '). NTFS metadata is still found from the uploads\ntfs folder."
+    }
+    $result.Message += $limit
+    $result
+}
+
 function Find-IbisVelociraptorResultsPath {
     [CmdletBinding()]
     param(
@@ -10315,7 +10434,8 @@ function Write-IbisResultsIndex {
     $rows = @(Get-IbisResultsRow $ModuleResults $Modules $SelectedIds $root $safeHost)
     if (-not @($rows | Where-Object { $_.Result -or $_.Log -or $_.Status -like 'Completed*' }).Count) { return }
 
-    $name = New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'Results'
+    # Name it for Ibis: it indexes every module in the run, not one tool.
+    $name = New-IbisHostPrefixedFileName -Hostname $safeHost -Suffix 'Ibis-Results'
     $base = Join-Path $root $name
     $marker = '<!-- Ibis results index v1 -->'
     $replacePair = $false
@@ -11373,12 +11493,16 @@ function Invoke-IbisJunteiIis {
         [string]$Hostname = '',
         [bool]$Sigma = $true,
         $CollectionResult,
+        # The folder the full Juntei collection read. Its request paths are
+        # relative to it, and it can sit above SourceRoot.
+        [string]$CollectionSourceRoot,
         [string]$ProgressPath,
         [int]$ProgressIndex = 0,
         [int]$ProgressTotal = 0
     )
 
     $ErrorActionPreference = 'Stop'
+    if ([string]::IsNullOrWhiteSpace($CollectionSourceRoot)) { $CollectionSourceRoot = $SourceRoot }
     $safeHost = ConvertTo-IbisSafeFileName -Value $Hostname -DefaultValue ''
     $hostRoot = Get-IbisHostOutputRoot -OutputRoot $OutputRoot -Hostname $safeHost
     $output = Get-IbisIisToolOutputDirectory -OutputRoot $OutputRoot -Hostname $safeHost -ToolFolder 'Juntei'
@@ -11480,12 +11604,12 @@ function Invoke-IbisJunteiIis {
         $summary.Created | Out-File -LiteralPath (Join-Path $sites '.ibis-juntei') -Encoding ASCII
         $coverage = @{}
         if ($CollectionResult.Status -eq 'Completed' -and $CollectionResult.Requests -and
-            $CollectionResult.SourceDirectory -eq $SourceRoot -and $CollectionResult.HostOutputRoot -eq $hostRoot -and
+            $CollectionResult.SourceDirectory -eq $CollectionSourceRoot -and $CollectionResult.HostOutputRoot -eq $hostRoot -and
             $CollectionResult.SHA256 -eq $summary.SHA256 -and $CollectionResult.Sigma -eq $Sigma) {
             try {
                 $summary.Version = $CollectionResult.Version
                 Write-IbisProgressEvent @progress -Stage 'Coverage' -Message 'Checking which original logs appear in the current Juntei requests table.'
-                $coverage = Get-IbisJunteiRequestCoverage -Requests $CollectionResult.Requests -SourceRoot $SourceRoot
+                $coverage = Get-IbisJunteiRequestCoverage -Requests $CollectionResult.Requests -SourceRoot $CollectionSourceRoot
             }
             catch { $summary.Warnings += "Unable to verify collection coverage. $($_.Exception.Message)" }
         }
@@ -12021,6 +12145,7 @@ Export-ModuleMember -Function Resolve-IbisComparablePath
 Export-ModuleMember -Function Test-IbisPathInsideRoot
 Export-ModuleMember -Function Test-IbisSourceWriteBoundary
 Export-ModuleMember -Function Test-IbisEvidenceRoot
+Export-ModuleMember -Function Resolve-IbisEvidenceRoot
 Export-ModuleMember -Function Find-IbisVelociraptorResultsPath
 Export-ModuleMember -Function Invoke-IbisVelociraptorResultsCopy
 Export-ModuleMember -Function ConvertTo-IbisSafeFileName

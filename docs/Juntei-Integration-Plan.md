@@ -48,8 +48,8 @@ Example with Ibis hostname WEB01 and Juntei computer identity WEB01. Paths below
 
 ~~~text
 WEB01\
-  WEB01-Results.html
-  WEB01-Results.csv
+  WEB01-Ibis-Results.html
+  WEB01-Ibis-Results.csv
   Juntei\
     Parsed\
       manifest.json

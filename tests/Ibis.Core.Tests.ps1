@@ -5306,3 +5306,118 @@ Describe 'Ibis IIS Log Parser parts note' {
         }
     }
 }
+
+Describe 'Ibis GUI file audit log' {
+    It 'writes every changed tool file to the session log in one pass' {
+        $root = Join-Path $TestDrive 'tools'
+        [void][IO.Directory]::CreateDirectory($root)
+        $log = Join-Path $TestDrive 'session.log'
+        & (Get-Module Ibis.Gui) {
+            param($Root, $Log)
+            $before = Get-IbisFileSystemSnapshot -RootPath $Root
+            foreach ($number in 1..300) { Set-Content -LiteralPath (Join-Path $Root "rule$number.yml") -Value 'x' }
+            $after = Get-IbisFileSystemSnapshot -RootPath $Root
+            Add-IbisFileSystemChangeLog -Before $before -After $after -Context 'tool download/install' -LogFilePath $Log
+        } $root $log
+
+        $lines = @(Get-Content -LiteralPath $log)
+        $lines.Count | Should Be 301
+        $lines[0] | Should Match 'File audit for tool download/install: 300 created, 0 updated, 0 removed\.$'
+        @($lines | Where-Object { $_ -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \[INFO\] File created: ' }).Count | Should Be 300
+    }
+}
+
+Describe 'Ibis evidence root discovery' {
+    BeforeEach {
+        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void][IO.Directory]::CreateDirectory($root)
+        $newVelociraptorCollection = {
+            param([string]$Collection)
+            $auto = [IO.Path]::Combine($Collection, 'uploads\auto\C%3A')
+            foreach ($relative in 'Windows\System32\config', 'Windows\System32\winevt\Logs', 'Windows\Prefetch', 'Users\Example') {
+                [void][IO.Directory]::CreateDirectory([IO.Path]::Combine($auto, $relative))
+            }
+            $ntfs = [IO.Path]::Combine($Collection, 'uploads\ntfs\%5C%5C.%5CC%3A')
+            [void][IO.Directory]::CreateDirectory([IO.Path]::Combine($ntfs, '$Extend'))
+            [IO.File]::WriteAllText([IO.Path]::Combine($ntfs, '$MFT'), 'mft')
+            [IO.File]::WriteAllText([IO.Path]::Combine($ntfs, '$Extend\$UsnJrnl%3A$J'), 'usn')
+            $auto
+        }
+    }
+
+    It 'uses a selected system root as it is' {
+        [void][IO.Directory]::CreateDirectory((Join-Path $root 'Windows\System32'))
+        $result = Resolve-IbisEvidenceRoot -SourceRoot $root
+        $result.Status | Should Be 'Direct'
+        $result.EvidenceRoot | Should Be $root
+    }
+
+    It 'finds the auto upload root in a Velociraptor collection and still finds NTFS metadata from it' {
+        $auto = & $newVelociraptorCollection (Join-Path $root 'Collection-WEB01')
+        $result = Resolve-IbisEvidenceRoot -SourceRoot (Join-Path $root 'Collection-WEB01')
+        $result.Status | Should Be 'Found'
+        $result.EvidenceRoot | Should Be $auto
+        $result.Message | Should Match 'found under the selected source'
+
+        $ntfs = Join-Path $root 'Collection-WEB01\uploads\ntfs\%5C%5C.%5CC%3A'
+        Find-IbisNtfsArtifactPath -SourceRoot $result.EvidenceRoot -ArtifactName '$MFT' | Should Be (Join-Path $ntfs '$MFT')
+        Find-IbisUsnJournalPath -SourceRoot $result.EvidenceRoot | Should Be (Join-Path $ntfs '$Extend\$UsnJrnl%3A$J')
+    }
+
+    It 'finds NTFS metadata when the selected source is the collection itself' {
+        $collection = Join-Path $root 'Collection-WEB01'
+        [void](& $newVelociraptorCollection $collection)
+        $ntfs = Join-Path $collection 'uploads\ntfs\%5C%5C.%5CC%3A'
+        Find-IbisNtfsArtifactPath -SourceRoot $collection -ArtifactName '$MFT' | Should Be (Join-Path $ntfs '$MFT')
+        Find-IbisUsnJournalPath -SourceRoot $collection | Should Be (Join-Path $ntfs '$Extend\$UsnJrnl%3A$J')
+    }
+
+    It 'treats auto and ntfs uploads in one collection as one host and prefers the fuller root' {
+        $auto = & $newVelociraptorCollection (Join-Path $root 'Collection')
+        [void][IO.Directory]::CreateDirectory((Join-Path $root 'Collection\uploads\ntfs\%5C%5C.%5CC%3A\Windows\System32'))
+        $result = Resolve-IbisEvidenceRoot -SourceRoot $root
+        $result.Status | Should Be 'Found'
+        $result.EvidenceRoot | Should Be $auto
+        $result.Candidates.Count | Should Be 2
+        $result.Message | Should Match 'same collection also has'
+    }
+
+    It 'stops rather than guess when the source holds more than one collection' {
+        [void](& $newVelociraptorCollection (Join-Path $root 'HOST1'))
+        [void](& $newVelociraptorCollection (Join-Path $root 'HOST2'))
+        $result = Resolve-IbisEvidenceRoot -SourceRoot $root
+        $result.Status | Should Be 'Ambiguous'
+        $result.EvidenceRoot | Should Be $root
+        $result.Message | Should Match 'HOST1'
+        $result.Message | Should Match 'HOST2'
+    }
+
+    It 'finds a KAPE triage root through a hidden wrapper folder' {
+        $wrapper = Join-Path $root 'Export'
+        $kape = Join-Path $wrapper 'KAPE\C'
+        [void][IO.Directory]::CreateDirectory((Join-Path $kape 'Windows\Prefetch'))
+        [IO.File]::SetAttributes($wrapper, [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::Directory)
+        $result = Resolve-IbisEvidenceRoot -SourceRoot $root
+        $result.Status | Should Be 'Found'
+        $result.EvidenceRoot | Should Be $kape
+    }
+
+    It 'does not follow a junction into another tree' {
+        $other = Join-Path $TestDrive ('other-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void][IO.Directory]::CreateDirectory((Join-Path $other 'C\Windows\System32'))
+        $selected = Join-Path $root 'Selected'
+        [void][IO.Directory]::CreateDirectory($selected)
+        cmd.exe /c mklink /J "$(Join-Path $selected 'link')" "$other" | Out-Null
+        $result = Resolve-IbisEvidenceRoot -SourceRoot $selected
+        $result.Status | Should Be 'NotFound'
+        $result.EvidenceRoot | Should Be $selected
+    }
+
+    It 'keeps the selected folder when nothing is found' {
+        [void][IO.Directory]::CreateDirectory((Join-Path $root 'Documents\Windows'))
+        $result = Resolve-IbisEvidenceRoot -SourceRoot $root
+        $result.Status | Should Be 'NotFound'
+        $result.EvidenceRoot | Should Be $root
+        $result.Message | Should Match 'selected folder only'
+    }
+}

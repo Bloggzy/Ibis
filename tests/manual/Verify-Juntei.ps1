@@ -73,14 +73,14 @@ foreach ($scan in $true,$false) {
         }
         $iis = $rows | Where-Object ModuleId -eq 'iis-juntei'
         if ((Get-Content $iis.Result.OutputPath -Raw) -notmatch 'Collection tables') { throw 'IIS results were not reused.' }
-        $index = "$root\output\WEB01\WEB01-Results.html"
+        $index = "$root\output\WEB01\WEB01-Ibis-Results.html"
         $page = Get-Content -LiteralPath $index -Raw
         if ($page -notmatch 'SuperTimeline.csv.gz' -or $page -notmatch 'PowerShellHistory.csv') { throw 'Incomplete host index.' }
         foreach ($link in [regex]::Matches($page, 'href="([^"]+)"')) {
             $target = [Uri]::new([Uri]$index, $link.Groups[1].Value).LocalPath
             if (-not (Test-Path -LiteralPath $target)) { throw "Missing host index link $target" }
         }
-        $entries = @(Import-Csv -LiteralPath "$root\output\WEB01\WEB01-Results.csv")
+        $entries = @(Import-Csv -LiteralPath "$root\output\WEB01\WEB01-Ibis-Results.csv")
         $web = @($entries | Where-Object Topic -eq 'IIS web activity')
         if ($web.Result -notcontains 'IIS\Config\WEB01-IIS-Sites.csv' -or $web.Artifact -notcontains 'IIS-Requests.csv') { throw 'Missing cross-tool IIS navigation.' }
         if (($entries.Artifact -contains 'IIS-SigmaAlerts.csv') -ne $scan) { throw 'Stale host CSV.' }
@@ -142,7 +142,7 @@ try {
             throw "Missing partial coverage warning. $($row.Result.Message)"
         }
     }
-    foreach ($view in 'Results.html','Results.csv') {
+    foreach ($view in 'Ibis-Results.html','Ibis-Results.csv') {
         if ((Get-Content -LiteralPath "$root\mixed-out\$view" -Raw) -notmatch 'Malformed rows skipped: 2') { throw "Missing warning in $view." }
     }
     $retained = @(Import-Csv -LiteralPath "$root\mixed-out\Juntei\Parsed\mixed\NetworkActivity\IIS-Requests.csv")

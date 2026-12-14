@@ -73,6 +73,8 @@ Also support Velociraptor upload layouts, including:
 - `uploads\auto\C%3A`
 - `uploads\ntfs\%5C%5C.%5CC%3A`
 
+The analyst may select a collection folder above the system root. Before a run, an evidence check or hostname extraction, the GUI calls `Resolve-IbisEvidenceRoot`, which searches below the selection (hidden-aware, no junctions) and passes the root it finds as `SourceRoot`. It never changes the analyst's path, logs which root it uses, and refuses to choose between roots from more than one collection. Roots under one `uploads` folder are one collection. The Juntei modules get the selected folder as `SelectedSourceRoot`, because Juntei does its own discovery and needs the `uploads\ntfs` files. NTFS metadata discovery walks up from `SourceRoot` to the `uploads\ntfs` folder, so it works from either.
+
 The registry hive preparation cache should be reusable for system hives and user hives such as `NTUSER.dat` and `UsrClass.dat`.
 
 ## Output Conventions
