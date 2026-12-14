@@ -2282,7 +2282,8 @@ function Show-IbisGui {
 
         foreach ($module in $block.Modules) {
             $checkBox = New-Object System.Windows.Forms.CheckBox
-            $checkBox.Text = $module.name
+            $moduleDisplay = Get-IbisModuleDisplay -Module $module
+            $checkBox.Text = $moduleDisplay.Text
             $checkBox.Tag = $module
             $checkBox.Checked = [bool]$module.enabledByDefault
             $checkBox.Location = New-Object System.Drawing.Point((12 + ($moduleColumn * $moduleColumnWidth)), ($moduleRow * $moduleRowHeight))
@@ -2290,8 +2291,8 @@ function Show-IbisGui {
             $modulePanel.Controls.Add($checkBox)
             $moduleCheckboxes += $checkBox
             $moduleCheckboxById[$module.id] = $checkBox
-            if (-not [string]::IsNullOrWhiteSpace([string]$module.hint)) {
-                $moduleToolTip.SetToolTip($checkBox, [string]$module.hint)
+            if (-not [string]::IsNullOrWhiteSpace($moduleDisplay.ToolTip)) {
+                $moduleToolTip.SetToolTip($checkBox, $moduleDisplay.ToolTip)
             }
             $moduleRow++
             if ($module.id -eq 'iis-juntei') {

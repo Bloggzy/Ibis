@@ -722,6 +722,29 @@ function Get-IbisDefenderExclusionStatus {
     }
 }
 
+function Get-IbisModuleDisplay {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][object]$Module)
+
+    # A module may carry a caution in config.json, for work that is slow or
+    # large. Mark its checkbox with the amber warning symbol and put the
+    # caution first in the hover help, so it is seen before the module is run.
+    $text = [string]$Module.name
+    $toolTip = [string]$Module.hint
+    $caution = [string]$Module.caution
+    if (-not [string]::IsNullOrWhiteSpace($caution)) {
+        $symbol = (Get-IbisSetupStepIndicator -State 'Attention').Symbol
+        $text = "$text $symbol"
+        $toolTip = ("$symbol $caution`r`n`r`n$toolTip").Trim()
+    }
+
+    [pscustomobject]@{
+        Text = $text
+        ToolTip = $toolTip
+        HasCaution = -not [string]::IsNullOrWhiteSpace($caution)
+    }
+}
+
 function Get-IbisSetupStepIndicator {
     [CmdletBinding()]
     param(
@@ -12104,6 +12127,7 @@ Export-ModuleMember -Function Test-IbisIsAdministrator
 Export-ModuleMember -Function Get-IbisDefenderExclusionRecommendation
 Export-ModuleMember -Function Get-IbisDefenderExclusionStatus
 Export-ModuleMember -Function Get-IbisSetupStepIndicator
+Export-ModuleMember -Function Get-IbisModuleDisplay
 Export-ModuleMember -Function Get-IbisToolDownloadReadiness
 Export-ModuleMember -Function Add-IbisDefenderExclusion
 Export-ModuleMember -Function Remove-IbisDefenderExclusion

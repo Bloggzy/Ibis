@@ -204,7 +204,7 @@ GUI behaviour:
 - Defender controls include check/add/remove exclusions and admin-aware enablement.
 - Run tools groups source, output, hostname, and processing modules.
 - Evidence source label should indicate read-only intent and warn users to use read-only mounts or evidence copies.
-- Processing module checkboxes have hover hints from `config.json`.
+- Processing module checkboxes have hover hints from `config.json`. A module with a `caution` (slow or large work) gets the amber warning symbol after its name, and the caution first in its hover help, through `Get-IbisModuleDisplay`.
 - DuckDB summaries depend on EvtxECmd.
 - Takajo depends on Hayabusa.
 - Hayabusa 4.0.0 replaced `csv-timeline` and `json-timeline` with `dfir-timeline -t csv|jsonl`. Ibis supports both eras: ask the installed executable with `Get-IbisHayabusaCapability`, then build arguments with `Get-IbisHayabusaTimelineArgumentList`. Never hard-code a timeline command.

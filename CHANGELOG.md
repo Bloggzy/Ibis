@@ -13,6 +13,7 @@ Ibis uses pre-1.0 semantic-style versioning while it is still in beta. Patch rel
 - Setup tools now says what it is doing while it checks the installed tools and records file changes, and shows a wait cursor. Before, the window stopped responding with no message.
 - The evidence source no longer has to be the exact system root. Ibis looks below the selected folder for a Windows system root, for example `uploads\auto\C%3A` in a Velociraptor collection or `KAPE\C` in a KAPE export, and the Run log says which folder it uses. If it finds roots from more than one collection, it lists them and does not start. NTFS metadata is still found in `uploads\ntfs`. The Juntei modules read the selected folder.
 - Renamed the run index to `HOSTNAME-Ibis-Results.html` and `HOSTNAME-Ibis-Results.csv`, so it is clear that it lists every module in the run, not one tool's results. An older `HOSTNAME-Results` pair stays where it is.
+- Juntei (full collection) now has a warning symbol after its name on Run tools. Its hover help says first that the run is slow and large, because Juntei parses everything below the selected folder, including `$MFT` and the USN journal. Other modules can use the same `caution` field in `config.json`.
 - The Persistence Hunter Options window and the README now say that the options apply only to the `Persistence\Juntei` report. The full collection's Persistence Hunter table keeps every severity.
 
 ## v0.8.6 - 2026-12-13

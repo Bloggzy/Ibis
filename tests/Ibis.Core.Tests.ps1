@@ -5421,3 +5421,31 @@ Describe 'Ibis evidence root discovery' {
         $result.Message | Should Match 'selected folder only'
     }
 }
+
+Describe 'Ibis module cautions' {
+    It 'marks the Juntei full collection with a warning symbol and puts the caution first in the hover help' {
+        $config = Get-IbisConfig -ProjectRoot $projectRoot
+        $module = $config.modules | Where-Object { $_.id -eq 'juntei' }
+        $display = Get-IbisModuleDisplay -Module $module
+        $symbol = [string][char]0x26A0
+        $display.HasCaution | Should Be $true
+        $display.Text | Should Be "Juntei (full collection) $symbol"
+        $display.ToolTip.StartsWith("$symbol Slow and large.") | Should Be $true
+        $display.ToolTip | Should Match '\$MFT'
+        $display.ToolTip | Should Match ([regex]::Escape([string]$module.hint))
+    }
+
+    It 'leaves a module without a caution unchanged' {
+        $display = Get-IbisModuleDisplay -Module ([pscustomobject]@{ name = 'Prefetch'; hint = 'Runs PECmd.' })
+        $display.HasCaution | Should Be $false
+        $display.Text | Should Be 'Prefetch'
+        $display.ToolTip | Should Be 'Runs PECmd.'
+    }
+
+    It 'gives every caution in config.json a non-empty text' {
+        $config = Get-IbisConfig -ProjectRoot $projectRoot
+        foreach ($module in @($config.modules | Where-Object { $_.PSObject.Properties.Name -contains 'caution' })) {
+            [string]::IsNullOrWhiteSpace([string]$module.caution) | Should Be $false
+        }
+    }
+}

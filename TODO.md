@@ -98,6 +98,7 @@ This roadmap reflects the current state as of `v0.7.1`. The major first-pass pro
 - [x] Treat missing tools as failed module results with summary JSON.
 - [x] Isolate User artefact processing failures per user and artefact so later artefacts/profiles continue.
 - [x] Use hidden-aware discovery for file/directory enumeration paths.
+- [x] Find the Windows system root below the selected source (for example `uploads\auto\C%3A` or `KAPE\C`) with `Resolve-IbisEvidenceRoot`, log which root is used, keep the selected path unchanged, and stop with a list when roots from more than one collection are found.
 - [x] Capture stderr for failed external tools where practical.
 - [x] Capture external tool stdout/stderr concurrently to avoid pipe-buffer hangs.
 - [x] Create a date-stamped session log file.
@@ -155,6 +156,7 @@ This roadmap reflects the current state as of `v0.7.1`. The major first-pass pro
 - [ ] Confirm forensic-webhistory output naming and content on Velociraptor/KAPE style collections.
 - [ ] Confirm ParseUSBs output naming and useful CSV inventory with real evidence.
 - [ ] Confirm MFTECmd `$MFT` and `$J` discovery across mounted images and Velociraptor NTFS upload folders.
+- [ ] Confirm evidence root discovery on real Velociraptor and KAPE collections, including collections where hives and event logs are split between `uploads\auto` and `uploads\ntfs`, and the time it takes on large collections.
 - [ ] Confirm user artefact coverage and per-user/per-artefact failure reporting for default/system profiles and regular user profiles.
 
 ## Hardening
