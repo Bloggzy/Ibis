@@ -4,7 +4,7 @@ All notable Ibis changes are recorded here.
 
 Ibis uses pre-1.0 semantic-style versioning while it is still in beta. Patch releases such as `v0.5.1` are intended for incremental project changes and small feature additions.
 
-## v0.8.7 - 2026-12-13
+## v0.8.7 - 2026-12-14
 
 - Added optional Juntei Persistence Hunter with severity, YAML profile, correlation and coverage options, a searchable offline HTML report and CSV exports under `Persistence\Juntei`. Compatible full-pass results can be reused when per-check coverage is disabled.
 - Moved the shared IIS Sigma checkbox beneath the Juntei IIS parser in the module list.

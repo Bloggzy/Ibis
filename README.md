@@ -498,7 +498,7 @@ Windows PowerShell 5.1:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-Location 'C:\Tools\Ibis'; Import-Module .\modules\Ibis.Core.psm1 -Force; Import-Module .\modules\Ibis.Gui.psm1 -Force; Invoke-Pester -Path .\tests -PassThru | Select-Object TotalCount, PassedCount, FailedCount"
 ```
 
-As of `v0.8.7`, both test runs pass with `395` tests.
+As of `v0.8.7`, both test runs pass with `402` tests.
 
 The Juntei Pester tests use synthetic service folders and simulated tool responses. For an offline check with an installed Juntei, run `.\tests\manual\Verify-Juntei.ps1 -ToolsRoot C:\DFIR\Tools`. It creates synthetic files under TestResults, checks both Sigma settings, verifies result links and source hashes, and retains its output for inspection.
 
