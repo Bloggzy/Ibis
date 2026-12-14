@@ -2409,6 +2409,12 @@ function Show-IbisGui {
     $runProgressLabel.Text = 'Ready'
     $runProgressLabel.Location = New-Object System.Drawing.Point(12, 580)
     $runProgressLabel.Size = New-Object System.Drawing.Size(350, 34)
+    # Progress messages can be long (the Juntei disk space check is three
+    # lines). Keep the label to its two lines, end cut text with an ellipsis,
+    # and show the whole message on hover. The log box below has it in full.
+    $runProgressLabel.AutoSize = $false
+    $runProgressLabel.AutoEllipsis = $true
+    $runProgressLabel.Add_TextChanged({ $moduleToolTip.SetToolTip($runProgressLabel, $runProgressLabel.Text) })
     $runTab.Controls.Add($runProgressLabel)
 
     $runProgressBar = New-Object System.Windows.Forms.ProgressBar

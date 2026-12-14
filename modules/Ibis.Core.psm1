@@ -3829,7 +3829,14 @@ function Invoke-IbisProcessCapture {
 
         # 0 means wait indefinitely.  Forensic parsers can legitimately run for
         # hours, so Ibis does not impose a default deadline on evidence work.
-        [int]$TimeoutSeconds = 0
+        [int]$TimeoutSeconds = 0,
+
+        # Called with the elapsed seconds every HeartbeatSeconds while the tool
+        # runs. Some tools print nothing until they end, so this lets a module
+        # say the tool is still working. A failing heartbeat is ignored.
+        [scriptblock]$Heartbeat,
+
+        [int]$HeartbeatSeconds = 30
     )
 
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -3880,7 +3887,17 @@ function Invoke-IbisProcessCapture {
         $stderrTask = $process.StandardError.ReadToEndAsync()
 
         $started = [DateTime]::UtcNow
+        $nextHeartbeat = $started.AddSeconds([math]::Max(1, $HeartbeatSeconds))
         while (-not $process.WaitForExit(500)) {
+            if ($null -ne $Heartbeat -and [DateTime]::UtcNow -ge $nextHeartbeat) {
+                $nextHeartbeat = [DateTime]::UtcNow.AddSeconds([math]::Max(1, $HeartbeatSeconds))
+                try {
+                    [void](& $Heartbeat ([int]([DateTime]::UtcNow - $started).TotalSeconds))
+                }
+                catch {
+                }
+            }
+
             if ($TimeoutSeconds -gt 0 -and ([DateTime]::UtcNow - $started).TotalSeconds -ge $TimeoutSeconds) {
                 $timedOut = $true
             }
@@ -3926,6 +3943,56 @@ function Invoke-IbisProcessCapture {
         Cancelled = $cancelled
         Stopped = $stopped
     }
+}
+
+function Format-IbisElapsedTime {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][int]$Seconds)
+
+    $span = [TimeSpan]::FromSeconds([math]::Max(0, $Seconds))
+    if ($span.TotalHours -ge 1) { return '{0}h {1}m' -f [int][math]::Floor($span.TotalHours), $span.Minutes }
+    if ($span.TotalMinutes -ge 1) { return '{0}m {1}s' -f $span.Minutes, $span.Seconds }
+    '{0}s' -f $span.Seconds
+}
+
+function Get-IbisRunningToolMessage {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][int]$ElapsedSeconds,
+
+        # A folder or file the tool writes while it runs. Optional.
+        [string]$WatchPath,
+
+        [string]$WatchLabel = 'written so far'
+    )
+
+    $message = "Still running after $(Format-IbisElapsedTime -Seconds $ElapsedSeconds)."
+    if ([string]::IsNullOrWhiteSpace($WatchPath) -or -not (Test-Path -LiteralPath $WatchPath)) {
+        return $message
+    }
+
+    $item = Get-Item -LiteralPath $WatchPath -Force -ErrorAction SilentlyContinue
+    $files = if ($item -and $item.PSIsContainer) {
+        @(Get-ChildItem -LiteralPath $WatchPath -Recurse -File -Force -ErrorAction SilentlyContinue)
+    }
+    elseif ($item) { @($item) }
+    else { @() }
+    if (-not $files.Count) {
+        return "$message Nothing $WatchLabel yet."
+    }
+
+    $bytes = [long]0
+    $newest = $files[0]
+    foreach ($file in $files) {
+        $bytes += $file.Length
+        if ($file.LastWriteTimeUtc -gt $newest.LastWriteTimeUtc) { $newest = $file }
+    }
+    $size = if ($bytes -ge 1GB) { '{0:N2} GiB' -f ($bytes / 1GB) } else { '{0:N1} MiB' -f ($bytes / 1MB) }
+    $name = $newest.Name
+    if ($item.PSIsContainer -and $newest.FullName.StartsWith($item.FullName, [StringComparison]::OrdinalIgnoreCase)) {
+        $name = $newest.FullName.Substring($item.FullName.Length).TrimStart('\', '/')
+    }
+    "$message $($files.Count) file(s), $size $WatchLabel. Newest: $name."
 }
 
 function Invoke-IbisRegRipperPlugin {
@@ -10855,8 +10922,9 @@ function Invoke-IbisJunteiCollection {
         $arguments = @('auto-parse','-d',$SourceRoot,'-o',$stage,'-K')
         if ($Sigma) { $arguments += '--sigma' }
         $summary.CommandLine = ConvertTo-IbisCommandLine -CommandSpec ([pscustomobject]@{ FilePath = $summary.ToolPath; ArgumentList = $arguments })
-        Write-IbisProgressEvent @progress -Stage 'Parsing' -Message "Reading $SourceRoot with Juntei. IIS Sigma enabled=$Sigma."
-        $processResult = Invoke-IbisProcessCapture -FilePath $summary.ToolPath -ArgumentList $arguments -WorkingDirectory $work
+        Write-IbisProgressEvent @progress -Stage 'Parsing' -Message "Reading $SourceRoot with Juntei. IIS Sigma enabled=$Sigma. Juntei reports nothing until it ends, so Ibis reports what it has written every 30 seconds."
+        $heartbeat = { param($Elapsed) Write-IbisProgressEvent @progress -Stage 'Parsing' -Message (Get-IbisRunningToolMessage -ElapsedSeconds $Elapsed -WatchPath $stage) }
+        $processResult = Invoke-IbisProcessCapture -FilePath $summary.ToolPath -ArgumentList $arguments -WorkingDirectory $work -Heartbeat $heartbeat
         $summary.ExitCode = $processResult.ExitCode
         if ($processResult.Cancelled -or (Test-IbisProcessCancellationRequested)) {
             $result.Status = 'Cancelled'
@@ -11109,7 +11177,8 @@ function Invoke-IbisJunteiPersistence {
             }
             $summary.CommandLine = ConvertTo-IbisCommandLine -CommandSpec ([pscustomobject]@{FilePath=$exe; ArgumentList=$arguments})
             Write-IbisProgressEvent @progress -Stage 'Parsing' -Message $summary.CommandLine
-            $processResult = Invoke-IbisProcessCapture -FilePath $exe -ArgumentList $arguments -WorkingDirectory $work
+            $heartbeat = { param($Elapsed) Write-IbisProgressEvent @progress -Stage 'Parsing' -Message (Get-IbisRunningToolMessage -ElapsedSeconds $Elapsed -WatchPath $stage) }
+            $processResult = Invoke-IbisProcessCapture -FilePath $exe -ArgumentList $arguments -WorkingDirectory $work -Heartbeat $heartbeat
             $summary.ExitCode = $processResult.ExitCode
             if ($processResult.Cancelled -or (Test-IbisProcessCancellationRequested)) { throw 'Persistence hunt cancelled.' }
             if ($processResult.ExitCode -ne 0) { throw "Persistence Hunter ended with $(Format-IbisProcessExitCode $processResult.ExitCode). See _Working." }
@@ -11321,7 +11390,9 @@ function Invoke-IbisJunteiTimeline {
         }
         $arguments = @('super-timeline','-d',$parsed,'-o',$stage,'--sort','--temp-dir',$scratch,'-K')
         $summary.CommandLine = ConvertTo-IbisCommandLine -CommandSpec ([pscustomobject]@{ FilePath = $exe; ArgumentList = $arguments })
-        $processResult = Invoke-IbisProcessCapture -FilePath $exe -ArgumentList $arguments -WorkingDirectory $parsed
+        Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'juntei-timeline' -ToolName 'Juntei sorted timeline' -Stage 'Sorting' -Message $summary.CommandLine -Index $ProgressIndex -Total $ProgressTotal
+        $heartbeat = { param($Elapsed) Write-IbisProgressEvent -ProgressPath $ProgressPath -ToolId 'juntei-timeline' -ToolName 'Juntei sorted timeline' -Stage 'Sorting' -Message (Get-IbisRunningToolMessage -ElapsedSeconds $Elapsed -WatchPath $scratch -WatchLabel 'of temporary and output files so far') -Index $ProgressIndex -Total $ProgressTotal }
+        $processResult = Invoke-IbisProcessCapture -FilePath $exe -ArgumentList $arguments -WorkingDirectory $parsed -Heartbeat $heartbeat
         $summary.ExitCode = $processResult.ExitCode
         if ($processResult.Cancelled -or (Test-IbisProcessCancellationRequested)) { throw 'Timeline sorting cancelled.' }
         if ($processResult.ExitCode -ne 0) { throw "Juntei timeline ended with $(Format-IbisProcessExitCode $processResult.ExitCode)." }
@@ -12128,6 +12199,8 @@ Export-ModuleMember -Function Get-IbisDefenderExclusionRecommendation
 Export-ModuleMember -Function Get-IbisDefenderExclusionStatus
 Export-ModuleMember -Function Get-IbisSetupStepIndicator
 Export-ModuleMember -Function Get-IbisModuleDisplay
+Export-ModuleMember -Function Get-IbisRunningToolMessage
+Export-ModuleMember -Function Format-IbisElapsedTime
 Export-ModuleMember -Function Get-IbisToolDownloadReadiness
 Export-ModuleMember -Function Add-IbisDefenderExclusion
 Export-ModuleMember -Function Remove-IbisDefenderExclusion

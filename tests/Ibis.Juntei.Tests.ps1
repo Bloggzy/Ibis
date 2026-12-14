@@ -335,6 +335,24 @@ Describe 'Juntei full collection' {
         Test-Path "$out\Juntei\Parsed" | Should Be $false
     }
 
+    It 'reports what Juntei has written while it runs' {
+        [void][IO.Directory]::CreateDirectory("$source\Windows\System32")
+        Mock -ModuleName Ibis.Core Invoke-IbisProcessCapture {
+            $stage = $ArgumentList[4]
+            [void][IO.Directory]::CreateDirectory("$stage\PC")
+            Set-Content "$stage\PC\MFT.csv" 'sample'
+            [void](& $Heartbeat 750)
+            [pscustomobject]@{ ExitCode = 3; StandardOutput = ''; StandardError = '' }
+        }
+        $progressPath = Join-Path $root 'progress.jsonl'
+        $null = Invoke-IbisJunteiCollection @params -ProgressPath $progressPath
+        $events = @(Get-Content -LiteralPath $progressPath | ForEach-Object { $_ | ConvertFrom-Json })
+        $beat = @($events | Where-Object { $_.Message -like 'Still running after*' })
+        $beat.Count | Should Be 1
+        $beat[0].Message | Should Be 'Still running after 12m 30s. 1 file(s), 0.0 MiB written so far. Newest: PC\MFT.csv.'
+        $beat[0].ToolId | Should Be 'juntei'
+    }
+
     It 'indexes only validated successful tables after a partial run, keeping the failed task log' {
         [void][IO.Directory]::CreateDirectory("$source\Windows\System32")
         Mock -ModuleName Ibis.Core Invoke-IbisProcessCapture {

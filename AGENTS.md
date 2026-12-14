@@ -110,6 +110,7 @@ Log:
 - File operations performed by Ibis, including create, update, move/rename, remove, backup, and copy where practical.
 - Move/rename hints from module results should be emitted through processing progress immediately after that module returns, not replayed in one end-of-run batch.
 - Multi-user modules should emit progress as each user artefact step runs so entries remain grouped by profile in chronological logs.
+- A tool that prints nothing until it ends must still show it is working. Pass `-Heartbeat` to `Invoke-IbisProcessCapture` and report `Get-IbisRunningToolMessage` (elapsed time, files and size written so far, newest file) every 30 seconds, as the Juntei modules do.
 - End-of-run summaries with worked, failed, and skipped module counts plus failed/skipped module and tool names with reasons, including nested per-user artefact failures/skips.
 
 Command line hints should also appear in the GUI run log so users can manually retry failed tools.

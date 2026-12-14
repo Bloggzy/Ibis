@@ -5449,3 +5449,30 @@ Describe 'Ibis module cautions' {
         }
     }
 }
+
+Describe 'Ibis running tool heartbeat' {
+    It 'calls the heartbeat while a quiet tool runs and ignores a failing heartbeat' {
+        $script:beats = @()
+        $shell = (Get-Process -Id $PID).Path
+        $result = Invoke-IbisProcessCapture -FilePath $shell -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 4') -HeartbeatSeconds 1 -Heartbeat {
+            param($Elapsed)
+            $script:beats += $Elapsed
+            throw 'a broken heartbeat must not stop the tool'
+        }
+        $result.ExitCode | Should Be 0
+        ($script:beats.Count -ge 2) | Should Be $true
+        ($script:beats[0] -ge 1) | Should Be $true
+    }
+
+    It 'reports elapsed time, files and size written so far, and the newest file' {
+        $watch = Join-Path $TestDrive 'stage'
+        Get-IbisRunningToolMessage -ElapsedSeconds 45 -WatchPath $watch | Should Be 'Still running after 45s.'
+        [void][IO.Directory]::CreateDirectory((Join-Path $watch 'WEB01\FileSystem'))
+        Get-IbisRunningToolMessage -ElapsedSeconds 750 -WatchPath $watch | Should Be 'Still running after 12m 30s. Nothing written so far yet.'
+        Set-Content -LiteralPath (Join-Path $watch 'WEB01\first.csv') -Value 'a'
+        $newest = Join-Path $watch 'WEB01\FileSystem\MFT.csv'
+        [IO.File]::WriteAllBytes($newest, (New-Object byte[] (2MB)))
+        (Get-Item -LiteralPath $newest).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(1)
+        Get-IbisRunningToolMessage -ElapsedSeconds 7300 -WatchPath $watch | Should Be 'Still running after 2h 1m. 2 file(s), 2.0 MiB written so far. Newest: WEB01\FileSystem\MFT.csv.'
+    }
+}
